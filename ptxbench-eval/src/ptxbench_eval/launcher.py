@@ -17,6 +17,7 @@ import requests
 
 from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
+from . import submission_usage
 from .feedback import feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
@@ -1546,6 +1547,16 @@ def _launch_one(
         exchange_stop.set()
     if exchange_thread is not None:
         exchange_thread.join(timeout=1)
+    if agent in submission_usage.CODEX_AGENTS:
+        # The request checkpoint omits the submitting response (see submission_usage); record it now that the
+        # rollout holds every response's usage. Never fail the run over this bookkeeping.
+        try:
+            recorded = submission_usage.record(registry, run_id, _agent_home(registry, run_id, agent))
+        except Exception as exc:  # noqa: BLE001
+            recorded = {"run_id": run_id, "error": f"{type(exc).__name__}: {exc}"}
+        registry.update_run(run_id, submission_usage=recorded)
+        if recorded.get("unresolved") or recorded.get("error") or recorded.get("skipped"):
+            print(f"WARNING [{run_id}]: submission usage incomplete: {recorded}", file=sys.stderr, flush=True)
     current = registry.get_run(run_id)
     if codex_goal_warning is not None:
         registry.update_run(

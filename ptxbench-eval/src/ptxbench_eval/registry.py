@@ -494,6 +494,26 @@ class Registry:
             atomic_write_json(path, trajectory)
             self._export_success(run_id, trajectory, run["manifest"]["language"])
 
+    def set_submission_usage(self, run_id: str, checkpoints: dict[str, dict[str, Any]]) -> int:
+        """Write submission_usage checkpoints next to each turn's request checkpoint; returns actions written."""
+        from .submission_usage import CHECKPOINT_KEY
+
+        run = self.get_run(run_id)
+        path = self.trajectory_path(run_id)
+        with file_lock(path.with_suffix(".lock")):
+            trajectory = read_json(path)
+            written = set()
+            for message in trajectory.get("messages", []):
+                ptxbench = (message.get("extra") or {}).get("ptxbench") or {}
+                checkpoint = checkpoints.get(ptxbench.get("action_id"))
+                if checkpoint is not None:
+                    ptxbench[CHECKPOINT_KEY] = checkpoint
+                    written.add(ptxbench["action_id"])
+            if written:
+                atomic_write_json(path, trajectory)
+                self._export_success(run_id, trajectory, run["manifest"]["language"])
+        return len(written)
+
     def _export_success(self, run_id: str, trajectory: dict[str, Any], language: str) -> None:
         # append_turn holds the trajectory lock, also used by the backfill CLI.
         # Artifact I/O must not turn a completed evaluation into a failed request.
