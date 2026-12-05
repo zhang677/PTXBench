@@ -7,6 +7,8 @@
 [![Blog Post](https://img.shields.io/badge/Blog-ptxbench.html-blue)](https://zhang677.github.io/blog_md/ptxbench.html)
 [![HuggingFace](https://img.shields.io/badge/🤗-PTXBench-yellow)](https://huggingface.co/collections/Genghan/ptxbench-qwen36-27b-sft-series)
 
+Please check our [website](https://zhang677.github.io/ptxbench) for the latest benchmark results.
+
 PTXBench contains one GPU profiling service and two ways to run kernel agents:
 the multiturn model loop and the coding-agent gateway. Fixit SFT and KernelGen
 use the same multiturn runner and prompt registry for source and final evaluation.
