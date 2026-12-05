@@ -27,21 +27,8 @@ it does not include paper outputs, plots, or the full prepared experiment matrix
 
 ## Collaborators
 
-Our collaborators include:
-
-<p>
-  <a href="https://ppl.stanford.edu/" title="Stanford University"><picture>
-    <source srcset="img/logos/stanford-white.svg" media="(prefers-color-scheme: dark)">
-    <img src="img/logos/stanford.svg" alt="Stanford University" height="26" align="middle">
-  </picture></a>
-
-  <a href="https://catalyst.cs.cmu.edu/" title="Carnegie Mellon University"><picture>
-    <source srcset="img/logos/cmu-white.svg" media="(prefers-color-scheme: dark)">
-    <img src="img/logos/cmu.svg" alt="Carnegie Mellon University" height="28" align="middle">
-  </picture></a>
-
-  <a href="https://radixark.ai/" title="RadixArk"><picture>
-    <source srcset="img/logos/radixark-white-text.svg" media="(prefers-color-scheme: dark)">
-    <img src="img/logos/radixark.svg" alt="RadixArk" height="30" align="middle">
-  </picture></a>
+<p align="left">
+  <a href="https://ppl.stanford.edu/" title="Stanford University"><picture><source srcset="img/logos/stanford-white.svg" media="(prefers-color-scheme: dark)"><img src="img/logos/stanford.svg" alt="Stanford University" height="26" align="middle"></picture></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://catalyst.cs.cmu.edu/" title="Carnegie Mellon University"><picture><source srcset="img/logos/cmu-white.svg" media="(prefers-color-scheme: dark)"><img src="img/logos/cmu.svg" alt="Carnegie Mellon University" height="28" align="middle"></picture></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://radixark.ai/" title="RadixArk"><picture><source srcset="img/logos/radixark-white-text.svg" media="(prefers-color-scheme: dark)"><img src="img/logos/radixark.svg" alt="RadixArk" height="30" align="middle"></picture></a>
 </p>
