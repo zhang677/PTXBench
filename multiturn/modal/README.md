@@ -35,11 +35,10 @@ configs use the `modal_profile_runtime.py` JSON format without a
 `modal.ptxbench_root` field. `run_modal_profile.py` is the lower level supervisor
 used by that runtime. Config paths resolve
 relative to the JSON file. Set `modal.gpu` to `B200`, `H100`, or `H200`; for
-coding agents, it must match `target_hardware`. The optional
-`modal.lock_gdn_bwd_reference` setting requires B200 and uses the bundled
-manifest. The optional `modal.patch_fla_fp32_state_dot` setting makes FLA's
-GDN/KDA backward reference accumulate its chunk-end state dot in FP32 on any
-GPU; it cannot be combined with the lock. Both launchers optionally accept a
+coding agents, it must match `target_hardware`. `H100` is requested from Modal
+as `H100!`, so it is never silently upgraded to an H200. The optional
+`modal.patch_fla_fp32_state_dot` setting makes FLA's GDN/KDA backward reference
+accumulate its chunk-end state dot in FP32 on any GPU. Both launchers optionally accept a
 top-level `dataset` object in Hugging Face mode. The sandbox then downloads and
 serves only the selected workloads instead of the bundled data; `modal.dataset`
 is rejected. Multiturn tasks select theirs with `workload_uuid`, which must

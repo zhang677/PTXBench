@@ -8,8 +8,7 @@ The Modal startup runs shell_step() in the profiling sandbox before the service
 starts, with the same code on every GPU. Patching requires every installed file to
 hash to the known FLA 0.5.2 source first. The step always runs: with
 FLA_FP32_STATE_DOT unset it restores a previously patched file and leaves
-unrecognized sources alone. It is independent of, and not combinable with, the
-B200 reference lock.
+unrecognized sources alone.
 """
 from __future__ import annotations
 

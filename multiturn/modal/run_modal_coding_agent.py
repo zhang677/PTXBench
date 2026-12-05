@@ -29,9 +29,9 @@ from urllib.request import urlopen
 import uuid
 
 PTXBENCH_GIT = 'https://github.com/zhang677/PTXBench.git'
-from modal_profile_runtime import (collect_reference_records, environment_options, GPU_ARCH,
-                                   image_metadata, modal_environment, read_dataset_provenance,
-                                   sandbox_image, sandbox_start)
+from modal_profile_runtime import (environment_options, GPU_ARCH, image_metadata, modal_environment,
+                                   modal_gpu_request, read_dataset_provenance, sandbox_image,
+                                   sandbox_start)
 import profile_dataset
 
 
@@ -120,10 +120,9 @@ def load_config(path, *, backend="modal"):
     if backend == 'modal':
         settings = config.setdefault('modal', {})
         if not isinstance(settings, dict) or set(settings) - {
-                'gpu', 'timeout_seconds', 'ready_timeout_seconds', 'lock_gdn_bwd_reference',
-                'patch_fla_fp32_state_dot'}:
+                'gpu', 'timeout_seconds', 'ready_timeout_seconds', 'patch_fla_fp32_state_dot'}:
             raise ValueError('modal accepts gpu, timeout_seconds, ready_timeout_seconds, '
-                             'lock_gdn_bwd_reference, and patch_fla_fp32_state_dot; '
+                             'and patch_fla_fp32_state_dot; '
                              'dataset is a top-level field')
         gpu = settings.setdefault('gpu', 'B200')
         if gpu not in GPU_ARCH or config.get('target_hardware') != [gpu]:
@@ -253,7 +252,7 @@ class ModalBackend:
         with modal.enable_output():
             self.sandbox = modal.Sandbox.create(
                 'bash', '-c', sandbox_start(config.get('dataset'), config['runs']), app=app,
-                image=image, gpu=settings['gpu'], cpu=8, memory=32768,
+                image=image, gpu=modal_gpu_request(settings['gpu']), cpu=8, memory=32768,
                 timeout=settings['timeout_seconds'], encrypted_ports=[10000],
                 env=modal_environment(settings['gpu'], **environment_options(settings)),
                 **options)
@@ -293,23 +292,14 @@ class ModalBackend:
             raise RuntimeError('Modal sandbox exited during the experiment')
 
     def release(self):
-        capture_error = None
         if self.sandbox is not None:
-            try:
-                if self.config['modal'].get('lock_gdn_bwd_reference') and self.sandbox.poll() is None:
-                    collect_reference_records(self.sandbox, self.folder)
-            except Exception as exc:
-                capture_error = exc
-            finally:
-                self.sandbox.terminate(wait=True)
+            self.sandbox.terminate(wait=True)
             if self.sandbox.poll() is None:
                 raise RuntimeError('Modal sandbox termination was not confirmed')
             self.sandbox = None
         for reader in self.readers:
             reader.join(timeout=5)
         self.readers.clear()
-        if capture_error is not None:
-            raise RuntimeError('could not preserve actual GDN reference configurations') from capture_error
 
 
 def execute(config, modal):
@@ -349,7 +339,7 @@ def execute(config, modal):
             with modal.enable_output():
                 sandbox = modal.Sandbox.create(
                     'bash', '-c', sandbox_start(config.get('dataset'), config['runs']), app=app,
-                    image=image, gpu=settings['gpu'], cpu=8, memory=32768,
+                    image=image, gpu=modal_gpu_request(settings['gpu']), cpu=8, memory=32768,
                     timeout=settings['timeout_seconds'],
                     encrypted_ports=[10000],
                     env=modal_environment(settings['gpu'], **environment_options(settings)),
@@ -436,8 +426,6 @@ def execute(config, modal):
             cleanup(stop_launcher)
             cleanup(stop_containers)
             if sandbox is not None:
-                if settings.get('lock_gdn_bwd_reference') and sandbox.poll() is None:
-                    cleanup(lambda: collect_reference_records(sandbox, root))
                 cleanup(lambda: sandbox.terminate(wait=True))
             for reader in readers:
                 reader.join(timeout=5)

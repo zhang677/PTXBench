@@ -8,12 +8,25 @@ files and writes one canonical CSV:
 
 Correct CUDA turns are verified in two steps. First, the candidate is compiled
 for the experiment architecture and its embedded cubin is inspected with
-``cuobjdump --dump-sass``. Candidates with a selected architecture-specific
-SASS family are then profiled through FIBServe. ``sass_arch_tag`` is set only
-when Nsight Compute reports positive predicate-true execution for a matching
-instruction. Raw collection covers all UTMA instructions and the Blackwell
-UTC, LDT, and STT families. The architecture tag reports raw instruction-family
-execution. No intermediate correctness CSV or CSV merge is required.
+``cuobjdump --dump-sass``. Candidates whose cubin could satisfy the rule below
+are then profiled through FIBServe, and ``sass_arch_tag`` is set only when
+Nsight Compute's predicate-true thread counts (``thread_inst_executed_true``)
+satisfy it. No intermediate correctness CSV or CSV merge is required.
+
+The rule is the paper's instruction qualification (Table "PTX interfaces and
+SASS execution criteria"): the rebuttal's v5 opcode sets, with DSMEM detected
+by the cluster barrier ``UCGABAR`` instead of ``STAS``. ``N_s`` is the
+predicate-true thread count of family ``s``; a kernel qualifies if C or D.
+
+    H100  C = N_{H,Q,I,B}GMMA > 0
+          D = N_UTMALDG + N_UTMASTG > 0  or  N_UCGABAR > 0
+    B200  C = N_UTC{H,Q,I,O}MMA > 0  and  N_LDTM + N_LDT > 0
+          D = N_UTMALDG + N_UTMASTG > 0  or  N_UTCCP + N_STTM + N_STT > 0
+              or  N_UCGABAR > 0
+
+TMA prefetch, cache control and reductions (``UTMAPF``, ``UTMACCTL``,
+``UTMACMDFLUSH``, ``UTMAREDG``), ``UTCBAR``/``UTCATOMSWS``, ``STAS`` and
+``UBLKCP`` are captured in the stored rows for audit but are neither C nor D.
 """
 
 from __future__ import annotations
@@ -32,7 +45,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import requests
@@ -44,12 +57,15 @@ from experiments.shared.code_utils import extract_code_block
 DEFAULT_OUTPUT_NAME = "turn_correctness_arch.csv"
 DEFAULT_STATIC_CACHE_DIR_NAME = "sass_cubin_cache_v1"
 DEFAULT_PROFILE_CACHE_DIR_NAME = "sass_profile_cache_v2"
-STATIC_CACHE_SCHEMA_VERSION = 2
-PROFILE_CACHE_SCHEMA_VERSION = 4
+STATIC_CACHE_SCHEMA_VERSION = 3
+PROFILE_CACHE_SCHEMA_VERSION = 5
 TERMINAL_TASK_STATUSES = {"completed", "failed"}
-RAW_TMA_SASS_COVERAGE = "utma-all-v1"
-BLACKWELL_TCGEN_PREFIXES = ("UTC", "LDT", "STT")
-BLACKWELL_RAW_SASS_COVERAGE = "ldt-stt-v1"
+# Versions the captured opcode rows and the rule; part of every cache key.
+SASS_RULE = "paper-v5-ucgabar-v1"
+
+FAMILIES = ("compute", "readout", "tma", "tmem", "dsmem")
+TMA_OPCODES = frozenset({"UTMALDG", "UTMASTG"})
+DSMEM_OPCODES = frozenset({"UCGABAR_ARV", "UCGABAR_WAIT"})
 
 
 @dataclass(frozen=True)
@@ -57,6 +73,7 @@ class ArchitectureConfig:
     tag: str
     target_hardware: tuple[str, ...]
     gencode: str
+    opcodes: dict[str, frozenset[str]]  # family -> base opcodes (text before the first ".")
 
 
 ARCHITECTURES = {
@@ -64,42 +81,55 @@ ARCHITECTURES = {
         tag="H",
         target_hardware=("H100",),
         gencode="arch=compute_90a,code=sm_90a",
+        opcodes={
+            "compute": frozenset({"HGMMA", "QGMMA", "IGMMA", "BGMMA"}),
+            "tma": TMA_OPCODES,
+            "dsmem": DSMEM_OPCODES,
+        },
     ),
     "blackwell": ArchitectureConfig(
         tag="B",
         target_hardware=("Blackwell",),
         gencode="arch=compute_100a,code=sm_100a",
+        opcodes={
+            "compute": frozenset({"UTCHMMA", "UTCQMMA", "UTCIMMA", "UTCOMMA"}),
+            "readout": frozenset({"LDTM", "LDT"}),
+            "tma": TMA_OPCODES,
+            "tmem": frozenset({"UTCCP", "STTM", "STT"}),
+            "dsmem": DSMEM_OPCODES,
+        },
     ),
 }
 
 BASE_FIELDS = ["trajectory_id", "turn", "correctness", "speedup"]
 SASS_FIELDS = [
     "source_sha256",
-    "raw_sass_coverage",
+    "sass_rule",
     "static_cache_file",
     "cache_file",
     "cubin_sass_arch_tag",
-    "cubin_gmma_instruction_count",
-    "cubin_tma_instruction_count",
-    "cubin_tcgen_instruction_count",
+    *(f"cubin_{family}_instruction_count" for family in FAMILIES),
     "cubin_container_sha256",
     "sass_arch_tag",
-    "sass_gmma_count",
-    "sass_tma_count",
-    "sass_tcgen_count",
-    "sass_gmma_thread_inst_executed_true",
-    "sass_tma_thread_inst_executed_true",
-    "sass_tcgen_thread_inst_executed_true",
+    "sass_tensor_compute",
+    "sass_data_movement",
+    *(f"sass_{family}_thread_inst_executed_true" for family in FAMILIES),
     "sass_profile_task_id",
     "sass_verification_status",
 ]
 
+# Rows stored as evidence: every family above plus the audit-only neighbours
+# (all UTMA*/UTC* forms, STAS, UBLKCP), so stored rows show what was excluded.
+SASS_OPCODE_PATTERN = (
+    r"[A-Z0-9]*GMMA(?:\.[A-Z0-9]+)*|UTMA[A-Z0-9.]*|UTC[A-Z0-9.]*|"
+    r"LDTM?(?:\.[A-Z0-9]+)*|STTM?(?:\.[A-Z0-9]+)*|UCGABAR_[A-Z]+(?:\.[A-Z0-9]+)*|"
+    r"STAS(?:\.[A-Z0-9]+)*|UBLKCP(?:\.[A-Z0-9]+)*"
+)
+
 # NCU's source page ends each instruction row with the requested warp-level
 # instruction count and predicate-true thread count, in request order.
 SASS_LINE_RE = re.compile(
-    r"^\s*0x[0-9a-f]+\s+.*?\b(?P<opcode>"
-    r"[A-Z0-9]*GMMA(?:\.[A-Z0-9]+)*|UTMA[A-Z0-9.]*|"
-    r"UTC[A-Z0-9.]*|LDTM?(?:\.[A-Z0-9]+)*|STTM?(?:\.[A-Z0-9]+)*)\b"
+    r"^\s*0x[0-9a-f]+\s+.*?\b(?P<opcode>" + SASS_OPCODE_PATTERN + r")\b"
     r".*?\s(?P<count>[0-9][0-9,]*)\s+(?P<pred_on_count>[0-9][0-9,]*)\s*$",
     re.IGNORECASE,
 )
@@ -107,11 +137,28 @@ SASS_LINE_RE = re.compile(
 # Executable cuobjdump rows begin with an address comment. Requiring the
 # address prevents opcode names in metadata from becoming static positives.
 STATIC_SASS_LINE_RE = re.compile(
-    r"^\s*/\*[0-9a-f]+\*/.*?\b(?P<opcode>"
-    r"[A-Z0-9]*GMMA(?:\.[A-Z0-9]+)*|UTMA[A-Z0-9.]*|"
-    r"UTC[A-Z0-9.]*|LDTM?(?:\.[A-Z0-9]+)*|STTM?(?:\.[A-Z0-9]+)*)\b",
+    r"^\s*/\*[0-9a-f]+\*/.*?\b(?P<opcode>" + SASS_OPCODE_PATTERN + r")\b",
     re.IGNORECASE,
 )
+
+
+def opcode_family(opcode: str, architecture: str) -> str | None:
+    """The rule family of a SASS opcode, or None if it is neither C nor D."""
+    base = opcode.upper().split(".", 1)[0]
+    for family, opcodes in ARCHITECTURES[architecture].opcodes.items():
+        if base in opcodes:
+            return family
+    return None
+
+
+def qualify(totals: dict[str, int], architecture: str) -> tuple[bool, bool]:
+    """The paper's (C, D) from per-family counts."""
+    if architecture == "hopper":
+        return totals["compute"] > 0, totals["tma"] > 0 or totals["dsmem"] > 0
+    return (
+        totals["compute"] > 0 and totals["readout"] > 0,
+        totals["tma"] > 0 or totals["tmem"] > 0 or totals["dsmem"] > 0,
+    )
 
 
 class ProfileError(RuntimeError):
@@ -133,9 +180,7 @@ class Candidate:
 @dataclass(frozen=True)
 class StaticSassEvidence:
     cubin_sass_arch_tag: str
-    cubin_gmma_instruction_count: int
-    cubin_tma_instruction_count: int
-    cubin_tcgen_instruction_count: int
+    instruction_counts: dict[str, int]  # family -> executable instruction addresses
     cubin_container_sha256: str
     matched_lines: tuple[str, ...]
     disassembly_line_count: int
@@ -144,15 +189,13 @@ class StaticSassEvidence:
 @dataclass(frozen=True)
 class DynamicSassEvidence:
     sass_arch_tag: str
-    gmma_count: int
-    tma_count: int
-    gmma_pred_on_thread_count: int
-    tma_pred_on_thread_count: int
+    tensor_compute: bool
+    data_movement: bool
+    thread_inst_executed_true: dict[str, int]  # family -> predicate-true threads
+    inst_executed: dict[str, int]  # family -> warp instructions on rows with true threads > 0
     matched_lines: tuple[str, ...]
     profile_line_count: int
     task_id: str = ""
-    tcgen_count: int = 0
-    tcgen_pred_on_thread_count: int = 0
 
 
 def nested_get(value: object, path: tuple[str, ...]) -> object | None:
@@ -286,34 +329,25 @@ def parse_static_sass(
     architecture: str,
     cubin_container_sha256: str = "",
 ) -> StaticSassEvidence:
-    """Count selected executable instruction addresses in cubin SASS."""
+    """Count rule-family instruction addresses in cubin SASS; tag if C or D could hold."""
 
     architecture = normalize_architecture(architecture)
-    config = ARCHITECTURES[architecture]
-    gmma_count = 0
-    tma_count = 0
-    tcgen_count = 0
+    counts = dict.fromkeys(FAMILIES, 0)
     matched_lines = []
     lines = text.splitlines()
     for line in lines:
         match = STATIC_SASS_LINE_RE.match(line)
         if match is None:
             continue
-        opcode = match.group("opcode").upper()
         matched_lines.append(line.rstrip())
-        if "GMMA" in opcode:
-            gmma_count += 1
-        elif opcode.startswith("UTMA"):
-            tma_count += 1
-        if opcode.startswith(BLACKWELL_TCGEN_PREFIXES):
-            tcgen_count += 1
+        family = opcode_family(match.group("opcode"), architecture)
+        if family is not None:
+            counts[family] += 1
 
-    has_target = (gmma_count > 0 or tma_count > 0) if architecture == "hopper" else (tcgen_count > 0 or tma_count > 0)
+    compute, data = qualify(counts, architecture)
     return StaticSassEvidence(
-        cubin_sass_arch_tag=config.tag if has_target else "",
-        cubin_gmma_instruction_count=gmma_count,
-        cubin_tma_instruction_count=tma_count,
-        cubin_tcgen_instruction_count=tcgen_count,
+        cubin_sass_arch_tag=ARCHITECTURES[architecture].tag if compute or data else "",
+        instruction_counts=counts,
         cubin_container_sha256=cubin_container_sha256,
         matched_lines=tuple(matched_lines),
         disassembly_line_count=len(lines),
@@ -326,51 +360,36 @@ def parse_dynamic_sass(
     architecture: str,
     task_id: str = "",
 ) -> DynamicSassEvidence:
-    """Parse selected SASS rows and require positive predicate-true execution."""
+    """Apply the rule to NCU source-page rows using predicate-true thread counts."""
 
     architecture = normalize_architecture(architecture)
-    config = ARCHITECTURES[architecture]
-    gmma_count = 0
-    tma_count = 0
-    tcgen_count = 0
-    gmma_pred_on_thread_count = 0
-    tma_pred_on_thread_count = 0
-    tcgen_pred_on_thread_count = 0
+    true_threads = dict.fromkeys(FAMILIES, 0)
+    executed = dict.fromkeys(FAMILIES, 0)
     matched_lines = []
     lines = text.splitlines()
     for line in lines:
         match = SASS_LINE_RE.match(line)
         if match is None:
             continue
-        opcode = match.group("opcode").upper()
-        count = int(match.group("count").replace(",", ""))
-        pred_on_count = int(match.group("pred_on_count").replace(",", ""))
         matched_lines.append(line.rstrip())
-        if "GMMA" in opcode:
-            gmma_pred_on_thread_count += pred_on_count
-            if pred_on_count > 0:
-                gmma_count += count
-        elif opcode.startswith("UTMA"):
-            tma_pred_on_thread_count += pred_on_count
-            if pred_on_count > 0:
-                tma_count += count
-        if opcode.startswith(BLACKWELL_TCGEN_PREFIXES):
-            tcgen_pred_on_thread_count += pred_on_count
-            if pred_on_count > 0:
-                tcgen_count += count
+        family = opcode_family(match.group("opcode"), architecture)
+        if family is None:
+            continue
+        pred_on_count = int(match.group("pred_on_count").replace(",", ""))
+        true_threads[family] += pred_on_count
+        if pred_on_count > 0:
+            executed[family] += int(match.group("count").replace(",", ""))
 
-    has_target = (gmma_count > 0 or tma_count > 0) if architecture == "hopper" else (tcgen_count > 0 or tma_count > 0)
+    compute, data = qualify(true_threads, architecture)
     return DynamicSassEvidence(
-        sass_arch_tag=config.tag if has_target else "",
-        gmma_count=gmma_count,
-        tma_count=tma_count,
-        gmma_pred_on_thread_count=gmma_pred_on_thread_count,
-        tma_pred_on_thread_count=tma_pred_on_thread_count,
+        sass_arch_tag=ARCHITECTURES[architecture].tag if compute or data else "",
+        tensor_compute=compute,
+        data_movement=data,
+        thread_inst_executed_true=true_threads,
+        inst_executed=executed,
         matched_lines=tuple(matched_lines),
         profile_line_count=len(lines),
         task_id=task_id,
-        tcgen_count=tcgen_count,
-        tcgen_pred_on_thread_count=tcgen_pred_on_thread_count,
     )
 
 
@@ -579,20 +598,16 @@ def submit_and_poll_profile(
     return parse_dynamic_sass(report, architecture=architecture, task_id=task_id)
 
 
-def raw_sass_cache_suffix(architecture: str) -> str:
-    """Version raw opcode coverage independently of downstream analysis rules."""
-    architecture = normalize_architecture(architecture)
-    suffix = f"\0raw-sass-{RAW_TMA_SASS_COVERAGE}"
-    if architecture == "blackwell":
-        suffix += f"-{BLACKWELL_RAW_SASS_COVERAGE}"
-    return suffix
+def sass_cache_suffix() -> str:
+    """Version captured opcode rows and the rule independently of the cache schema."""
+    return f"\0sass-rule-{SASS_RULE}"
 
 
 def static_source_hash(source: str, architecture: str) -> str:
     architecture = normalize_architecture(architecture)
     material = (
         f"sass-cubin-v{STATIC_CACHE_SCHEMA_VERSION}\0{architecture}\0{source}"
-        f"{raw_sass_cache_suffix(architecture)}"
+        f"{sass_cache_suffix()}"
     ).encode()
     return hashlib.sha256(material).hexdigest()
 
@@ -602,7 +617,7 @@ def profile_source_hash(source: str, definition: str, workload: str, architectur
     material = (
         f"sass-profile-v{PROFILE_CACHE_SCHEMA_VERSION}\0"
         f"{architecture}\0{definition}\0{workload}\0{source}"
-        f"{raw_sass_cache_suffix(architecture)}"
+        f"{sass_cache_suffix()}"
     ).encode()
     return hashlib.sha256(material).hexdigest()
 
@@ -634,39 +649,30 @@ def load_cached_static_evidence(path: Path) -> StaticSassEvidence:
     data = json.loads(path.read_text())
     if data.get("schema_version") != STATIC_CACHE_SCHEMA_VERSION:
         raise ValueError(f"unsupported static cache schema in {path}")
-    if data.get("raw_sass_coverage") != raw_sass_cache_suffix(data["architecture"]).lstrip("\0"):
-        raise ValueError(f"unsupported raw SASS coverage in {path}")
+    if data.get("sass_rule") != SASS_RULE:
+        raise ValueError(f"unsupported SASS rule in {path}")
     evidence = data["evidence"]
-    return StaticSassEvidence(
-        cubin_sass_arch_tag=evidence["cubin_sass_arch_tag"],
-        cubin_gmma_instruction_count=int(evidence["cubin_gmma_instruction_count"]),
-        cubin_tma_instruction_count=int(evidence["cubin_tma_instruction_count"]),
-        cubin_tcgen_instruction_count=int(evidence["cubin_tcgen_instruction_count"]),
+    parsed = parse_static_sass(
+        "\n".join(evidence["matched_lines"]),
+        architecture=data["architecture"],
         cubin_container_sha256=evidence.get("cubin_container_sha256", ""),
-        matched_lines=tuple(evidence["matched_lines"]),
-        disassembly_line_count=int(evidence["disassembly_line_count"]),
     )
+    return replace(parsed, disassembly_line_count=int(evidence["disassembly_line_count"]))
 
 
 def load_cached_dynamic_evidence(path: Path) -> DynamicSassEvidence:
     data = json.loads(path.read_text())
     if data.get("schema_version") != PROFILE_CACHE_SCHEMA_VERSION:
         raise ValueError(f"unsupported profile cache schema in {path}")
-    if data.get("raw_sass_coverage") != raw_sass_cache_suffix(data["architecture"]).lstrip("\0"):
-        raise ValueError(f"unsupported raw SASS coverage in {path}")
+    if data.get("sass_rule") != SASS_RULE:
+        raise ValueError(f"unsupported SASS rule in {path}")
     evidence = data["evidence"]
-    return DynamicSassEvidence(
-        sass_arch_tag=evidence["sass_arch_tag"],
-        gmma_count=int(evidence["gmma_count"]),
-        tma_count=int(evidence["tma_count"]),
-        gmma_pred_on_thread_count=int(evidence["gmma_pred_on_thread_count"]),
-        tma_pred_on_thread_count=int(evidence["tma_pred_on_thread_count"]),
-        matched_lines=tuple(evidence["matched_lines"]),
-        profile_line_count=int(evidence["profile_line_count"]),
+    parsed = parse_dynamic_sass(
+        "\n".join(evidence["matched_lines"]),
+        architecture=data["architecture"],
         task_id=evidence.get("task_id", ""),
-        tcgen_count=int(evidence.get("tcgen_count", 0)),
-        tcgen_pred_on_thread_count=int(evidence.get("tcgen_pred_on_thread_count", 0)),
     )
+    return replace(parsed, profile_line_count=int(evidence["profile_line_count"]))
 
 
 def cache_static_evidence(path: Path, candidate: Candidate, architecture: str, evidence: StaticSassEvidence) -> None:
@@ -674,7 +680,7 @@ def cache_static_evidence(path: Path, candidate: Candidate, architecture: str, e
         path,
         {
             "schema_version": STATIC_CACHE_SCHEMA_VERSION,
-            "raw_sass_coverage": raw_sass_cache_suffix(architecture).lstrip("\0"),
+            "sass_rule": SASS_RULE,
             "architecture": normalize_architecture(architecture),
             "source_sha256": candidate.source_sha256,
             "first_seen_at": {"trajectory_id": candidate.trajectory_id, "turn": candidate.turn},
@@ -695,7 +701,7 @@ def cache_dynamic_evidence(
         path,
         {
             "schema_version": PROFILE_CACHE_SCHEMA_VERSION,
-            "raw_sass_coverage": raw_sass_cache_suffix(architecture).lstrip("\0"),
+            "sass_rule": SASS_RULE,
             "architecture": normalize_architecture(architecture),
             "definition": definition,
             "workload": workload,
@@ -779,7 +785,7 @@ def export_run(
             if not verify_sass:
                 row["sass_verification_status"] = "not_requested"
                 continue
-            row["raw_sass_coverage"] = raw_sass_cache_suffix(architecture).lstrip("\0")
+            row["sass_rule"] = SASS_RULE
             assistant = assistant_by_turn.get(turn)
             candidate = candidate_from_message(trajectory_id, turn, assistant or {})
             if candidate is None:
@@ -903,9 +909,7 @@ def export_run(
         row.update(
             {
                 "cubin_sass_arch_tag": cubin.cubin_sass_arch_tag,
-                "cubin_gmma_instruction_count": cubin.cubin_gmma_instruction_count,
-                "cubin_tma_instruction_count": cubin.cubin_tma_instruction_count,
-                "cubin_tcgen_instruction_count": cubin.cubin_tcgen_instruction_count,
+                **{f"cubin_{family}_instruction_count": count for family, count in cubin.instruction_counts.items()},
                 "cubin_container_sha256": cubin.cubin_container_sha256,
             }
         )
@@ -922,12 +926,12 @@ def export_run(
         row.update(
             {
                 "sass_arch_tag": dynamic.sass_arch_tag,
-                "sass_gmma_count": dynamic.gmma_count,
-                "sass_tma_count": dynamic.tma_count,
-                "sass_tcgen_count": dynamic.tcgen_count,
-                "sass_gmma_thread_inst_executed_true": dynamic.gmma_pred_on_thread_count,
-                "sass_tma_thread_inst_executed_true": dynamic.tma_pred_on_thread_count,
-                "sass_tcgen_thread_inst_executed_true": dynamic.tcgen_pred_on_thread_count,
+                "sass_tensor_compute": int(dynamic.tensor_compute),
+                "sass_data_movement": int(dynamic.data_movement),
+                **{
+                    f"sass_{family}_thread_inst_executed_true": count
+                    for family, count in dynamic.thread_inst_executed_true.items()
+                },
                 "sass_profile_task_id": dynamic.task_id,
                 "sass_verification_status": (
                     "dynamic_present" if dynamic.sass_arch_tag == config.tag else "dynamic_not_executed"
@@ -1064,18 +1068,17 @@ def main() -> None:
                 fieldnames = set(reader.fieldnames or [])
                 previous_rows = list(reader)
             required_output_fields = {
-                "sass_arch_tag", "sass_verification_status", "raw_sass_coverage",
+                "sass_arch_tag", "sass_verification_status", "sass_rule",
                 "source_sha256", "static_cache_file", "cache_file",
             }
             if not required_output_fields.issubset(fieldnames):
-                raise ValueError(f"{output_path} does not use the native SASS schema; rerun with --force")
+                raise ValueError(f"{output_path} does not use the current SASS schema; rerun with --force")
             if not args.skip_sass_verification:
-                coverage = raw_sass_cache_suffix(experiment["arch"]).lstrip("\0")
                 if any(
-                    row.get("correctness") == "Correct" and row.get("raw_sass_coverage") != coverage
+                    row.get("correctness") == "Correct" and row.get("sass_rule") != SASS_RULE
                     for row in previous_rows
                 ):
-                    raise ValueError(f"{output_path} has outdated SASS coverage; rerun with --force")
+                    raise ValueError(f"{output_path} has an outdated SASS rule; rerun with --force")
             print(f"{run_dir}: skipped existing figures/{args.out_name}")
             continue
 

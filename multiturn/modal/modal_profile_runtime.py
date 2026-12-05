@@ -69,67 +69,23 @@ def modal_base_image(modal):
 
 
 
-def modal_environment(gpu, lock_gdn_bwd_reference=False, patch_fla_fp32_state_dot=False):
-    """Validate the opt-in reference patches and construct the shared sandbox env."""
-    if type(lock_gdn_bwd_reference) is not bool:
-        raise ValueError('modal.lock_gdn_bwd_reference must be a boolean')
-    if lock_gdn_bwd_reference and gpu != 'B200':
-        raise ValueError('modal.lock_gdn_bwd_reference is supported only on B200')
+def modal_gpu_request(gpu):
+    """Modal may silently upgrade "H100" to an H200; "H100!" requests H100 only."""
+    return 'H100!' if gpu == 'H100' else gpu
+
+
+def modal_environment(gpu, patch_fla_fp32_state_dot=False):
+    """Validate the opt-in reference patch and construct the shared sandbox env."""
     if type(patch_fla_fp32_state_dot) is not bool:
         raise ValueError('modal.patch_fla_fp32_state_dot must be a boolean')
-    if lock_gdn_bwd_reference and patch_fla_fp32_state_dot:
-        raise ValueError('modal.patch_fla_fp32_state_dot is independent of lock_gdn_bwd_reference; enable one')
-    env = {'PROFILE_GPU': gpu, 'TVM_FFI_CUDA_ARCH_LIST': GPU_ARCH[gpu],
-           'LOCK_GDN_BWD_REFERENCE': '1' if lock_gdn_bwd_reference else '0',
-           'FLA_FP32_STATE_DOT': '1' if patch_fla_fp32_state_dot else '0'}
-    return env
+    return {'PROFILE_GPU': gpu, 'TVM_FFI_CUDA_ARCH_LIST': GPU_ARCH[gpu],
+            'FLA_FP32_STATE_DOT': '1' if patch_fla_fp32_state_dot else '0'}
 
 
 def environment_options(settings):
     """The modal_environment keywords from a modal config block or argparse namespace."""
     get = settings.get if isinstance(settings, dict) else lambda key, default: getattr(settings, key, default)
-    return dict(lock_gdn_bwd_reference=get('lock_gdn_bwd_reference', False),
-                patch_fla_fp32_state_dot=get('patch_fla_fp32_state_dot', False))
-
-
-# Embed the validated source lock so all Modal launch paths use the same payload.
-_GDN_HELPER = Path(__file__).with_name('modal_gdn_reference.py').read_text()
-_GDN_MANIFEST = Path(__file__).with_name('gdn_reference_lock_b200.json').read_text()
-B200_FLA_PATCH = ("""
-if os.environ['PROFILE_GPU'] == 'B200' and os.environ.get('LOCK_GDN_BWD_REFERENCE') == '1':
-    import site
-    try:
-        if 'B200' not in name:
-            raise RuntimeError('GDN reference lock requires an actual B200')
-        helper = Path(site.getsitepackages()[0]) / 'modal_gdn_reference.py'
-        helper.write_text(""" + repr(_GDN_HELPER) + """)
-        manifest_text = """ + repr(_GDN_MANIFEST) + """
-        manifest = json.loads(manifest_text)
-        Path('/workspace/gdn-reference-lock.json').write_text(manifest_text)
-        from modal_gdn_reference import prepare_compiler, apply_lock, install_capture_hook
-        compiler = prepare_compiler(manifest)
-        info['fla_patches'] = [apply_lock(manifest, name)]
-        info['gdn_reference_compiler'] = compiler
-        info['gdn_reference_capture_hook'] = install_capture_hook(
-            '/workspace/flashinfer-bench-private/flashinfer_bench/bench/evaluators/default.py')
-    except Exception as exc:
-        raise RuntimeError(f'MODAL_PROFILE_FATAL: {exc}') from exc
-""")
-
-
-def collect_reference_records(sandbox, directory):
-    """Save actual worker selections before the owned sandbox is released."""
-    code = ("import json; from pathlib import Path; "
-            "root=Path('/workspace/gdn-reference-records'); "
-            "manifest=Path('/workspace/gdn-reference-lock.json'); "
-            "print(json.dumps({'records':[json.loads(p.read_text()) for p in sorted(root.glob('reference-*.json'))], "
-            "'manifest':json.loads(manifest.read_text()) if manifest.exists() else None}))")
-    process = sandbox.exec('python3', '-c', code, timeout=30)
-    payload = json.loads(process.stdout.read())
-    process.wait()
-    if process.returncode:
-        raise RuntimeError('could not collect actual GDN reference configurations')
-    Path(directory, 'gdn_reference_records.json').write_text(json.dumps(payload, indent=2) + '\n')
+    return dict(patch_fla_fp32_state_dot=get('patch_fla_fp32_state_dot', False))
 
 
 # Use the same install-only prefix as radix/prepare_profile.sh. Do not duplicate
@@ -170,19 +126,11 @@ assert (x + 1).item() == 2
 info = dict(gpu=name, cuda_capability=torch.cuda.get_device_capability(0),
             torch=torch.__version__, ptxbench_revision=subprocess.check_output(
                 ['git', '-C', '/workspace/PTXBench', 'rev-parse', 'HEAD'], text=True).strip())
-''' + B200_FLA_PATCH + r'''
 Path('/workspace/modal-runtime.json').write_text(json.dumps(info, indent=2))
 print(json.dumps(info), flush=True)
 PY
 # Apply or restore FLA's FP32 state dot (modal.patch_fla_fp32_state_dot) before any reference runs.
-''' + fla_fp32_state_dot.shell_step() + r'''# The compiler alias exists only after preparation; export it for subsequent
-# dataset/reference/candidate processes, including FlashInfer timing imports.
-if [ "$PROFILE_GPU" = B200 ] && [ "${LOCK_GDN_BWD_REFERENCE:-0}" = 1 ]; then
-    export TRITON_PTXAS_BLACKWELL_PATH=/workspace/gdn-reference-ptxas
-    export TRITON_CACHE_DIR=/workspace/triton-gdn-reference-lock-v1
-    export FLA_CACHE_MODE=disabled
-fi
-env LD_LIBRARY_PATH= /workspace/acc/bin/python /workspace/dataset/generate_blobs.py \
+''' + fla_fp32_state_dot.shell_step() + r'''env LD_LIBRARY_PATH= /workspace/acc/bin/python /workspace/dataset/generate_blobs.py \
     --dataset-root /workspace/dataset --device cuda:0
 exec /workspace/acc/bin/flashinfer-bench serve --local /workspace/dataset \
     --devices cuda:0 --host 0.0.0.0 --port 10000 \
@@ -292,7 +240,7 @@ def load_config(path):
     modal_numbers = ('cpu', 'memory_mib', 'timeout_seconds', 'ready_timeout_seconds',
                      'poll_interval_seconds', 'health_failure_threshold', 'drain_timeout_seconds')
     fields(modal, (*modal_numbers, 'app_name', 'gpu', 'state_dir'), 'modal',
-           optional=('lock_gdn_bwd_reference', 'patch_fla_fp32_state_dot'))
+           optional=('patch_fla_fp32_state_dot',))
     for key in modal_numbers:
         positive(modal[key], f'modal.{key}')
     for key in ('app_name', 'gpu'):

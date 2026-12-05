@@ -30,9 +30,9 @@ from urllib.parse import quote
 from urllib.request import urlopen
 import uuid
 
-from modal_profile_runtime import (collect_reference_records, environment_options, GPU_ARCH,
-                                   image_metadata, modal_environment, read_dataset_provenance,
-                                   sandbox_image, sandbox_start)
+from modal_profile_runtime import (environment_options, GPU_ARCH, image_metadata, modal_environment,
+                                   modal_gpu_request, read_dataset_provenance, sandbox_image,
+                                   sandbox_start)
 
 HERE = Path(__file__).resolve().parent
 MULTITURN = HERE.parent
@@ -91,8 +91,6 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app-name', required=True)
     parser.add_argument('--gpu', choices=GPU_ARCH, required=True)
-    parser.add_argument('--lock-gdn-bwd-reference', action='store_true',
-                        help='pin the validated GDN backward reference configuration on B200')
     parser.add_argument('--patch-fla-fp32-state-dot', action='store_true',
                         help="accumulate FLA's GDN/KDA backward chunk-end state dot in FP32")
     parser.add_argument('--cpu', type=positive, required=True)
@@ -332,7 +330,7 @@ class Attempt:
         async def create():
             task = asyncio.ensure_future(modal.Sandbox.create.aio(
                 'bash', '-c', self.startup, app=app, name=self.metadata['sandbox_name'],
-                image=image, gpu=args.gpu, cpu=args.cpu, memory=args.memory_mib,
+                image=image, gpu=modal_gpu_request(args.gpu), cpu=args.cpu, memory=args.memory_mib,
                 timeout=args.timeout_seconds, encrypted_ports=[10000],
                 env=modal_environment(args.gpu, **environment_options(args)), **options))
             try:
@@ -494,8 +492,6 @@ class Attempt:
         # the GPU here also avoids paying for a sandbox while model calls drain.
         actions = [lambda: remove_containers(self.metadata['container_label'])]
         if self.sandbox is not None:
-            if getattr(self.args, 'lock_gdn_bwd_reference', False) and self.sandbox.poll() is None:
-                actions.append(lambda: collect_reference_records(self.sandbox, self.directory))
             actions.append(lambda: self.sandbox.terminate(wait=True))
         for action in actions:
             try:
@@ -532,8 +528,6 @@ class Attempt:
         attempt(stop_runner)
         attempt(lambda: remove_containers(self.metadata['container_label']))
         if self.sandbox is not None:
-            if getattr(self.args, 'lock_gdn_bwd_reference', False) and self.sandbox.poll() is None:
-                attempt(lambda: collect_reference_records(self.sandbox, self.directory))
             attempt(lambda: self.sandbox.terminate(wait=True))
         else:
             # Creation may have succeeded server-side before a client failure.
