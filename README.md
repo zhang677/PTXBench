@@ -9,7 +9,7 @@
 
 📊 See the latest results on our [leaderboard](https://zhang677.github.io/ptxbench).
 
-🤝 **We'd love your help growing PTXBench!** We welcome new models and coding agents, new kernels and tasks, and support for more GPUs. Contributors whose work is validated will be invited to co-author our future publications. Get in touch with Genghan Zhang at [zgh23@stanford.edu](mailto:zgh23@stanford.edu).
+🤝 **We'd love your help growing PTXBench!** We welcome new workloads, models, and support for more GPUs and languages. Contributors whose work is validated will be invited to co-author our future publications. Get in touch with Genghan Zhang at [zgh23@stanford.edu](mailto:zgh23@stanford.edu).
 
 PTXBench contains one GPU profiling service and two ways to run kernel agents:
 the multiturn model loop and the coding-agent gateway. Fixit SFT and KernelGen
