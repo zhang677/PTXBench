@@ -1,16 +1,19 @@
-<h1 align="center">
+<p align="center">
   <img src="img/ptxbench-logo.png" alt="PTXBench logo" height="64" align="middle">
-</h1>
+</p>
+
+<p align="center">
+  <a href="https://arxiv.org/pdf/2608.17379"><img src="https://img.shields.io/badge/arXiv-2608.17379-b31b1b.svg" alt="Paper"></a>
+  <a href="https://zhang677.github.io/blog_md/ptxbench.html"><img src="https://img.shields.io/badge/Blog-ptxbench.html-blue" alt="Blog Post"></a>
+  <a href="https://huggingface.co/collections/Genghan/ptxbench-qwen36-27b-sft-series"><img src="https://img.shields.io/badge/🤗-PTXBench-yellow" alt="HuggingFace"></a>
+</p>
 
 <div align="center">
     <img src="img/main.png" alt="Method" style="width:85%;">
 </div> 
 
-[![Paper](https://img.shields.io/badge/arXiv-2608.17379-b31b1b.svg)](https://arxiv.org/pdf/2608.17379)
-[![Blog Post](https://img.shields.io/badge/Blog-ptxbench.html-blue)](https://zhang677.github.io/blog_md/ptxbench.html)
-[![HuggingFace](https://img.shields.io/badge/🤗-PTXBench-yellow)](https://huggingface.co/collections/Genghan/ptxbench-qwen36-27b-sft-series)
 
-📊 See the latest results on our [leaderboard](https://zhang677.github.io/ptxbench).
+📊 Check the latest results on our [leaderboard](https://zhang677.github.io/ptxbench).
 
 🤝 **We'd love your help growing PTXBench!** We welcome new workloads, models, and support for more GPUs and languages. Contributors whose work is validated will be invited to co-author our future publications. Get in touch with Genghan Zhang at [zgh23@stanford.edu](mailto:zgh23@stanford.edu).
 
