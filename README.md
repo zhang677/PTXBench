@@ -1,6 +1,5 @@
 <h1 align="center">
-  <img src="img/ptxbench-logo.svg" alt="PTXBench logo" height="64" align="middle">
-  PTXBench
+  <img src="img/ptxbench-logo.png" alt="PTXBench logo" height="64" align="middle">
 </h1>
 
 <div align="center">
