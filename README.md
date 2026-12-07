@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="img/ptxbench-logo.png" alt="PTXBench logo" height="64" align="middle">
+  <img src="img/ptxbench-logo-v2.png" alt="PTXBench logo" height="64" align="middle">
 </p>
 
 <p align="center">
