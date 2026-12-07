@@ -1,8 +1,12 @@
+<h1 align="center">
+  <img src="img/ptxbench-logo.svg" alt="PTXBench logo" height="64" align="middle">
+  PTXBench
+</h1>
+
 <div align="center">
     <img src="img/main.png" alt="Method" style="width:85%;">
 </div> 
 
-# PTXBench
 [![Paper](https://img.shields.io/badge/arXiv-2608.17379-b31b1b.svg)](https://arxiv.org/pdf/2608.17379)
 [![Blog Post](https://img.shields.io/badge/Blog-ptxbench.html-blue)](https://zhang677.github.io/blog_md/ptxbench.html)
 [![HuggingFace](https://img.shields.io/badge/🤗-PTXBench-yellow)](https://huggingface.co/collections/Genghan/ptxbench-qwen36-27b-sft-series)
