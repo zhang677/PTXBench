@@ -11,7 +11,7 @@ import torch
 from flashinfer_bench.bench.config import ResolvedEvalConfig
 from flashinfer_bench.bench.evaluators.evaluator import Evaluator
 from flashinfer_bench.bench.runner.runner import BaselineHandle, DeviceBaseline
-from flashinfer_bench.bench.timing import time_runnable
+from flashinfer_bench.bench.timing import time_runnable, time_runnable_rotating
 from flashinfer_bench.bench.utils import (
     compute_error_stats,
     gen_inputs,
@@ -256,21 +256,64 @@ class DefaultEvaluator(Evaluator):
         cfg: ResolvedEvalConfig,
         log_path: str,
         device: str,
+        ref_outputs: Optional[List[List[torch.Tensor]]] = None,
     ) -> Tuple[Performance, Optional[Evaluation]]:
-        sol_latencies: List[float] = []
+        """Time the solution round-robin over the trial inputs.
+
+        Rotating the trial input sets means no call repeats the previous call's
+        inputs, so results cached from the previous call cannot be replayed. When
+        ``ref_outputs`` is given and this evaluator uses the default correctness
+        check, every call's output is also checked against the reference for its
+        inputs, with DPS outputs poisoned beforehand, so a call that skips the
+        computation is reported as INCORRECT_NUMERICAL.
+        """
         is_dps = sol_runnable.metadata.destination_passing_style
+        check = ref_outputs is not None and cls._checks_timed_outputs()
+        # One output set shared by all trials: a call that leaves it untouched
+        # keeps the poison rather than a previous call's result.
+        output_tensors = allocate_outputs(definition, inputs[0], device) if is_dps else []
+        arg_sets = [list(inp) + output_tensors for inp in inputs]
+
+        def before_call(j: int) -> None:
+            if check:
+                _poison(output_tensors)
+
+        def after_call(j: int, result: Any) -> None:
+            if not check:
+                return
+            out = output_tensors if is_dps else normalize_result(definition, result, device)
+            mismatch = _timed_output_mismatch(definition, out, ref_outputs[j], cfg)
+            if mismatch is not None:
+                raise mismatch
 
         try:
-            for inp in inputs:
-                if is_dps:
-                    # DPS style: allocate outputs and include in args
-                    output_tensors = allocate_outputs(definition, inp, device)
-                    args = list(inp) + output_tensors
-                else:
-                    # Value-returning style
-                    args = list(inp)
-                ms = time_runnable(sol_runnable, args, cfg.warmup_runs, cfg.iterations, device)
-                sol_latencies.append(ms)
+            sol_latencies = time_runnable_rotating(
+                sol_runnable,
+                arg_sets,
+                cfg.warmup_runs,
+                cfg.iterations,
+                device,
+                before_call=before_call,
+                after_call=after_call,
+            )
+        except _TimedOutputMismatch as e:
+            print(
+                f"Output check during timing failed: {e}. The kernel passed the correctness "
+                "check but returned a wrong result when called repeatedly with rotating "
+                "inputs (e.g. it reused a result from a previous call).",
+                file=sys.stderr,
+            )
+            correctness = Correctness(
+                max_relative_error=e.max_rel,
+                max_absolute_error=e.max_abs,
+                extra={"timed_output_check": str(e)},
+            )
+            return None, make_eval(
+                status=EvaluationStatus.INCORRECT_NUMERICAL,
+                device=device,
+                log_path=log_path,
+                correctness=correctness,
+            )
         except Exception:
             traceback.print_exc()
             return None, make_eval(
@@ -291,3 +334,67 @@ class DefaultEvaluator(Evaluator):
         )
 
         return performance, None
+
+    @classmethod
+    def _checks_timed_outputs(cls) -> bool:
+        """Check timed outputs only where the default correctness criterion applies.
+
+        Subclasses that override ``check_correctness`` (sampling, low-bit, DSA)
+        judge outputs differently, so they get rotation without the output check.
+        """
+        return cls.check_correctness.__func__ is DefaultEvaluator.check_correctness.__func__
+
+
+class _TimedOutputMismatch(Exception):
+    """A timed call returned outputs that do not match the reference."""
+
+    def __init__(self, message: str, max_abs: float, max_rel: float):
+        super().__init__(message)
+        self.max_abs = max_abs
+        self.max_rel = max_rel
+
+
+def _poison(tensors: List[torch.Tensor]) -> None:
+    """Fill outputs with values a kernel that actually ran would overwrite."""
+    for t in tensors:
+        if t.dtype == torch.bool:
+            t.fill_(True)
+        elif t.is_floating_point() or t.is_complex():
+            try:
+                t.fill_(float("nan"))
+            except (RuntimeError, NotImplementedError):
+                t.fill_(torch.finfo(t.dtype).max)
+        else:
+            t.fill_(torch.iinfo(t.dtype).max)
+
+
+def _timed_output_mismatch(
+    definition: Definition,
+    out: List[torch.Tensor],
+    ref_out: List[torch.Tensor],
+    cfg: ResolvedEvalConfig,
+) -> Optional[_TimedOutputMismatch]:
+    """Return why ``out`` fails the default correctness criterion, or None."""
+    for name, sol, ref in zip(definition.outputs, out, ref_out):
+        if tuple(sol.shape) != tuple(ref.shape) or sol.dtype != ref.dtype:
+            return _TimedOutputMismatch(
+                f"output '{name}' has shape/dtype {tuple(sol.shape)}/{sol.dtype}",
+                float("nan"),
+                float("nan"),
+            )
+        for non_finite, value in ((torch.isinf, float("inf")), (torch.isnan, float("nan"))):
+            try:
+                if non_finite(sol).any().item():
+                    return _TimedOutputMismatch(
+                        f"output '{name}' contains non-finite values", value, value
+                    )
+            except NotImplementedError:
+                pass
+        abs_err, rel_err, exceeds_tol, _ = compute_error_stats(sol, ref, cfg, output_name=name)
+        if exceeds_tol:
+            return _TimedOutputMismatch(
+                f"output '{name}' max abs error {abs_err:.3g}, max rel error {rel_err:.3g}",
+                abs_err,
+                rel_err,
+            )
+    return None

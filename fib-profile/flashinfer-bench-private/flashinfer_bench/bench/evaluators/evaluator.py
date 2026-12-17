@@ -62,6 +62,7 @@ class Evaluator(ABC):
         cfg: ResolvedEvalConfig,
         log_path: str,
         device: str,
+        ref_outputs: Optional[List[List[torch.Tensor]]] = None,
     ) -> Tuple[Performance, Optional[Evaluation]]: ...
 
     @classmethod
@@ -96,6 +97,7 @@ class Evaluator(ABC):
             cfg=cfg,
             log_path=log_path,
             device=device,
+            ref_outputs=ref_outputs,
         )
 
         if evaluation is not None:
