@@ -93,10 +93,12 @@ import triton
 import flash_kda
 import deep_gemm
 import quack
+from importlib.metadata import version
 
 assert torch.__version__ == "2.12.1+cu130", torch.__version__
 assert triton.__version__ == "3.7.1", triton.__version__
-assert deep_gemm.__version__.endswith("+5081f85"), deep_gemm.__version__
+# deep_gemm.__version__ is the bare "2.8.2"; the +<commit> local tag is only in the dist metadata.
+assert version("deep_gemm").endswith("+5081f85"), version("deep_gemm")
 PY
 
 if [ "$FIB_DATASET_MODE" = bundled ]; then
