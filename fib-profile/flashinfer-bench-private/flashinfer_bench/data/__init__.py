@@ -11,7 +11,14 @@ from .json_utils import (
 from .solution import BuildSpec, Solution, SourceFile, SupportedBindings, SupportedLanguages
 from .trace import Correctness, Environment, Evaluation, EvaluationStatus, Performance, Trace
 from .trace_set import SpeedupMetrics, TraceSet, TraceSetSummary
-from .workload import InputSpec, RandomInput, SafetensorsInput, ScalarInput, Workload
+from .workload import (
+    GeneratedInput,
+    InputSpec,
+    RandomInput,
+    SafetensorsInput,
+    ScalarInput,
+    Workload,
+)
 
 __all__ = [
     # Definition types
@@ -30,6 +37,7 @@ __all__ = [
     "RandomInput",
     "ScalarInput",
     "SafetensorsInput",
+    "GeneratedInput",
     "InputSpec",
     "Workload",
     # Trace types

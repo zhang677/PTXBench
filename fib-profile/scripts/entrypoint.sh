@@ -13,6 +13,10 @@ FLASH_KDA_REPO_URL="https://github.com/MoonshotAI/FlashKDA.git"
 FLASH_KDA_DIR="${FLASH_KDA_DIR:-$WORKDIR/flash-kda}"
 DEEPGEMM_REPO_URL="https://github.com/deepseek-ai/DeepGEMM.git"
 DEEPGEMM_DIR="${DEEPGEMM_DIR:-$WORKDIR/DeepGEMM}"
+# Pinned: DeepGEMM 09e7d8e (2.9.4, 2026-11-26) breaks every SM90 FP8 kernel on CUDA 13.0
+# (common/math.cuh calls the SM100-only __fmul2_rn), so the H100 fp8_gemm_nt references
+# fail to JIT. 5081f85 (2.8.2) is the commit the fp8 GEMM blobs and baselines were made with.
+DEEPGEMM_REVISION="5081f8513af57e61696de4f4f04b0e707ffb503e"
 # DeepGEMM's host extension needs C++20 <format> (GCC 13+); the default compiler stays.
 DEEPGEMM_CC="${DEEPGEMM_CC:-gcc-13}"
 DEEPGEMM_CXX="${DEEPGEMM_CXX:-g++-13}"
@@ -45,16 +49,27 @@ uv pip install --index-strategy unsafe-best-match \
     --extra-index-url https://download.pytorch.org/whl/cu130 \
     -e "$BENCH_ROOT[serve,profile-cu130]"
 
-# Build source-only GPU packages from the default branch on a fresh clone. Reuse
-# an existing checkout as-is; there is no commit pin or automatic branch change.
+# Build source-only GPU packages from git. With an empty revision, a fresh clone uses
+# the default branch and an existing checkout is reused as-is. With a revision, both a
+# fresh clone and an existing checkout are moved to that commit before building.
 build_from_git() {
-    local url="$1" dir="$2"
-    shift 2
+    local url="$1" dir="$2" revision="$3"
+    shift 3
     if [ ! -e "$dir" ]; then
         git clone "$url" "$dir"
     elif [ ! -e "$dir/.git" ]; then
         echo "[entrypoint] ERROR: $dir exists but is not a git checkout" >&2
         exit 1
+    fi
+    if [ -n "$revision" ]; then
+        if ! git -C "$dir" cat-file -e "$revision^{commit}" 2>/dev/null; then
+            git -C "$dir" fetch "$url" "$revision"
+        fi
+        git -C "$dir" checkout -q --detach "$revision"
+        if [ "$(git -C "$dir" rev-parse HEAD)" != "$revision" ]; then
+            echo "[entrypoint] ERROR: $dir is not at pinned revision $revision" >&2
+            exit 1
+        fi
     fi
     git -C "$dir" submodule update --init --recursive
     (
@@ -62,7 +77,7 @@ build_from_git() {
         env "$@" uv pip install -v --no-build-isolation .
     )
 }
-build_from_git "$FLASH_KDA_REPO_URL" "$FLASH_KDA_DIR"
+build_from_git "$FLASH_KDA_REPO_URL" "$FLASH_KDA_DIR" ""
 # DeepGEMM backs the fp8_gemm_nt_* reference implementations.
 for compiler in "$DEEPGEMM_CC" "$DEEPGEMM_CXX"; do
     if ! command -v "$compiler" >/dev/null; then
@@ -70,7 +85,7 @@ for compiler in "$DEEPGEMM_CC" "$DEEPGEMM_CXX"; do
         exit 1
     fi
 done
-build_from_git "$DEEPGEMM_REPO_URL" "$DEEPGEMM_DIR" CC="$DEEPGEMM_CC" CXX="$DEEPGEMM_CXX"
+build_from_git "$DEEPGEMM_REPO_URL" "$DEEPGEMM_DIR" "$DEEPGEMM_REVISION" CC="$DEEPGEMM_CC" CXX="$DEEPGEMM_CXX"
 
 python - <<'PY'
 import torch
@@ -81,6 +96,7 @@ import quack
 
 assert torch.__version__ == "2.12.1+cu130", torch.__version__
 assert triton.__version__ == "3.7.1", triton.__version__
+assert deep_gemm.__version__.endswith("+5081f85"), deep_gemm.__version__
 PY
 
 if [ "$FIB_DATASET_MODE" = bundled ]; then

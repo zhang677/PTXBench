@@ -16,6 +16,7 @@ from flashinfer_bench.data import (
     Environment,
     Evaluation,
     EvaluationStatus,
+    GeneratedInput,
     Performance,
     RandomInput,
     SafetensorsInput,
@@ -98,6 +99,7 @@ __all__ = [
     # Trace types
     "RandomInput",
     "SafetensorsInput",
+    "GeneratedInput",
     "Workload",
     "Correctness",
     "Performance",

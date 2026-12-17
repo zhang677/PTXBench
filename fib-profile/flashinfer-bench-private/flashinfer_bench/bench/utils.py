@@ -14,6 +14,7 @@ import safetensors.torch as st
 import torch
 
 from flashinfer_bench.bench.config import ResolvedEvalConfig
+from flashinfer_bench.bench.input_generators import generate_inputs
 from flashinfer_bench.data import (
     Correctness,
     Definition,
@@ -348,11 +349,14 @@ def gen_inputs(
     shapes = definition.get_input_shapes(workload.axes)
     dev = torch.device(device)
     out: List[Any] = []
+    generated = generate_inputs(definition, workload, dev)
 
     for idx, (name, spec) in enumerate(definition.inputs.items()):
         dtype = dtype_str_to_torch_dtype(spec.dtype)
 
-        if name in workload.inputs and workload.inputs[name].type == "safetensors":
+        if name in generated:
+            out.append(generated[name])
+        elif name in workload.inputs and workload.inputs[name].type == "safetensors":
             if safe_tensors is None or name not in safe_tensors:
                 raise RuntimeError(f"Missing required safetensors input '{name}'")
             t_cpu = safe_tensors[name]

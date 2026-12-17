@@ -44,6 +44,14 @@ elif [ "$3 $4 $5 $6" = 'submodule update --init --recursive' ]; then
     [ -d "$2/.git" ] || exit 1
     [ "${TEST_SUBMODULE_FAIL:-}" = "$(basename "$2")" ] && exit 1
     exit 0
+elif [ "$3 $4" = 'cat-file -e' ]; then
+    [ -e "$2/.git/has_pin" ]
+elif [ "$3" = fetch ]; then
+    touch "$2/.git/has_pin"
+elif [ "$3 $4 $5" = 'checkout -q --detach' ]; then
+    printf '%s\n' "$6" > "$2/.git/head"
+elif [ "$3 $4" = 'rev-parse HEAD' ]; then
+    if [ -n "${TEST_REV_PARSE:-}" ]; then printf '%s\n' "$TEST_REV_PARSE"; else cat "$2/.git/head"; fi
 else
     exit 1
 fi
@@ -85,10 +93,20 @@ exit "${TEST_GENERATE_EXIT:-0}"
             "git -C " + str(self.root / "flash-kda") + " submodule update --init --recursive",
             "flash-kda install pip install -v --no-build-isolation .",
             "git clone https://github.com/deepseek-ai/DeepGEMM.git " + str(self.root / "DeepGEMM"),
+        ] + self.deepgemm_pin_steps(fetch=True) + [
             "git -C " + str(self.root / "DeepGEMM") + " submodule update --init --recursive",
             "DeepGEMM install pip install -v --no-build-isolation .",
             "validate",
         ]
+
+    DEEPGEMM_REVISION = "5081f8513af57e61696de4f4f04b0e707ffb503e"
+
+    def deepgemm_pin_steps(self, fetch):
+        d = "git -C " + str(self.root / "DeepGEMM") + " "
+        rev = self.DEEPGEMM_REVISION
+        return ([d + f"cat-file -e {rev}^{{commit}}"]
+                + ([d + f"fetch https://github.com/deepseek-ai/DeepGEMM.git {rev}"] if fetch else [])
+                + [d + f"checkout -q --detach {rev}", d + "rev-parse HEAD"])
 
     def write(self, path, text):
         path.write_text(text)
@@ -106,6 +124,34 @@ exit "${TEST_GENERATE_EXIT:-0}"
         result = self.run_entrypoint()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), self.install_steps + ["serve"])
+
+    def test_existing_deepgemm_checkout_moves_to_pinned_revision(self):
+        (self.root / "DeepGEMM/.git").mkdir(parents=True)
+        (self.root / "DeepGEMM/.git/head").write_text("09e7d8e7edfb12b84042526bff814844b2c1dbbf\n")
+        result = self.run_entrypoint()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.log.read_text().splitlines()
+        self.assertNotIn("git clone https://github.com/deepseek-ai/DeepGEMM.git " + str(self.root / "DeepGEMM"), lines)
+        start = lines.index(self.deepgemm_pin_steps(fetch=True)[0])
+        self.assertEqual(lines[start:start + 4], self.deepgemm_pin_steps(fetch=True))
+        self.assertEqual((self.root / "DeepGEMM/.git/head").read_text().strip(), self.DEEPGEMM_REVISION)
+
+    def test_pinned_revision_already_present_is_not_fetched(self):
+        (self.root / "DeepGEMM/.git").mkdir(parents=True)
+        (self.root / "DeepGEMM/.git/has_pin").touch()
+        result = self.run_entrypoint()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.log.read_text().splitlines()
+        start = lines.index(self.deepgemm_pin_steps(fetch=False)[0])
+        self.assertEqual(lines[start:start + 3], self.deepgemm_pin_steps(fetch=False))
+        self.assertFalse(any(" fetch " in line for line in lines))
+
+    def test_wrong_deepgemm_revision_stops_before_build(self):
+        result = self.run_entrypoint(TEST_REV_PARSE="0" * 40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not at pinned revision", result.stderr)
+        self.assertNotIn("DeepGEMM install pip install -v --no-build-isolation .", self.log.read_text())
+        self.assertFalse(self.compiler_log.exists() and "DeepGEMM" in self.compiler_log.read_text())
 
     def test_installs_consolidated_profile_extra(self):
         result = self.run_entrypoint()

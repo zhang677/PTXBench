@@ -1,6 +1,6 @@
 """Specification for workloads, which defines the input tensors for a kernel."""
 
-from typing import Dict, Literal, Optional, Union
+from typing import Any, Dict, Literal, Optional, Union
 
 from pydantic import Field, model_validator
 
@@ -60,7 +60,27 @@ class SafetensorsInput(BaseModelWithDocstrings):
     """Key identifier for the specific tensor within the safetensors file."""
 
 
-InputSpec = Union[RandomInput, SafetensorsInput, ScalarInput]
+class GeneratedInput(BaseModelWithDocstrings):
+    """Input produced by a registered generator at evaluation time.
+
+    Some inputs must be generated together, e.g. FP8 data and the scale factors from the
+    same quantization. Inputs that name the same ``generator`` with equal ``params`` share
+    one generator call per trial, and each takes the generated tensor ``tensor_key``
+    (default: the input's own name). Like ``RandomInput``, every trial gets fresh values,
+    so no blob or stored output is needed.
+    """
+
+    type: Literal["generated"] = "generated"
+    """The input type identifier for generated data."""
+    generator: NonEmptyString
+    """Name of a generator in ``flashinfer_bench.bench.input_generators``."""
+    params: Dict[str, Any] = Field(default_factory=dict)
+    """Generator-specific parameters (JSON values)."""
+    tensor_key: Optional[NonEmptyString] = None
+    """Key of the generated tensor this input takes; defaults to the input name."""
+
+
+InputSpec = Union[RandomInput, SafetensorsInput, ScalarInput, GeneratedInput]
 """Union type representing all possible input specification types."""
 
 
