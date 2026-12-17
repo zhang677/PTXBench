@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import List, Literal, Optional, Union
 
-from flashinfer_bench.data import Solution, TraceSet, Workload
+from flashinfer_bench.agents._definition import resolve_definition
+from flashinfer_bench.data import Definition, Solution, Workload
 from flashinfer_bench.utils import run_managed_subprocess
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ def flashinfer_bench_run_sanitizer(
     tmpdir: Optional[str] = None,
     max_lines: Optional[int] = None,
     print_limit: Optional[int] = None,
+    _definition: Optional[Definition] = None,
 ) -> str:
     """Run compute-sanitizer checks on a solution with a specific workload:
     memcheck, racecheck, initcheck, synccheck.
@@ -102,6 +104,9 @@ def flashinfer_bench_run_sanitizer(
         Temporary directory. If not provided, uses system default.
     max_lines : int, optional
         Maximum number of lines in output. If None, returns full output.
+    _definition : Definition, optional
+        Service-internal; omitted from the tool schema. The caller's Definition for the
+        solution, used instead of reloading it from ``trace_set_path``.
 
     Returns
     -------
@@ -133,17 +138,9 @@ def flashinfer_bench_run_sanitizer(
         except Exception as e:
             return f"ERROR: Failed to parse workload file: {e}"
 
-    try:
-        trace_set = TraceSet.from_path(trace_set_path)
-    except Exception as e:
-        return f"ERROR: Failed to load trace set: {e}"
-
-    if solution.definition not in trace_set.definitions:
-        return (
-            f"ERROR: Definition '{solution.definition}' not found in trace database. "
-            f"Available definitions: {list(trace_set.definitions.keys())}"
-        )
-    definition = trace_set.definitions[solution.definition]
+    definition = resolve_definition(solution, _definition, trace_set_path)
+    if isinstance(definition, str):
+        return definition
 
     if shutil.which(sanitizer_path) is None:
         return (

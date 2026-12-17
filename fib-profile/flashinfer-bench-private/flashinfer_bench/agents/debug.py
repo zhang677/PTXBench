@@ -19,7 +19,8 @@ from flashinfer_bench.agents.sanitizer import (
     SanitizerType,
     _build_sanitizer_command,
 )
-from flashinfer_bench.data import Solution, TraceSet, Workload
+from flashinfer_bench.agents._definition import resolve_definition
+from flashinfer_bench.data import Definition, Solution, Workload
 from flashinfer_bench.utils import run_managed_subprocess
 
 logger = logging.getLogger(__name__)
@@ -687,6 +688,7 @@ def flashinfer_bench_debug_solution(
     source_context_lines: int = 4,
     enable_coredump: bool = True,
     coredump_grace_seconds: float = 30,
+    _definition: Optional[Definition] = None,
 ) -> DebugResponse:
     """Run a generated kernel under CUDA debug tooling and return structured metadata.
 
@@ -694,6 +696,9 @@ def flashinfer_bench_debug_solution(
     ``kernel.cu:<line>`` locations back to the submitted source. For hangs/timeouts,
     it enables CUDA user-triggered core dumps and writes to the generated pipe before
     killing the process group, leaving a dump path in the report for cuda-gdb/nvdisasm.
+
+    ``_definition`` is service-internal: the caller's Definition for the solution, used
+    instead of reloading it from ``trace_set_path``.
     """
     loaded_solution = _load_solution(solution)
     if isinstance(loaded_solution, str):
@@ -717,17 +722,9 @@ def flashinfer_bench_debug_solution(
             f"Must be one of: {sorted(VALID_SANITIZER_TYPES)}"
         )
 
-    try:
-        trace_set = TraceSet.from_path(trace_set_path)
-    except Exception as e:
-        return _metadata_response(f"ERROR: Failed to load trace set: {e}")
-
-    if solution.definition not in trace_set.definitions:
-        return _metadata_response(
-            f"ERROR: Definition '{solution.definition}' not found in trace database. "
-            f"Available definitions: {list(trace_set.definitions.keys())}"
-        )
-    definition = trace_set.definitions[solution.definition]
+    definition = resolve_definition(solution, _definition, trace_set_path)
+    if isinstance(definition, str):
+        return _metadata_response(definition)
 
     if shutil.which(sanitizer_path) is None:
         return _metadata_response(

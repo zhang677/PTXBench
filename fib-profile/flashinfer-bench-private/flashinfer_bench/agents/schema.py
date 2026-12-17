@@ -124,6 +124,10 @@ def function_to_schema(func: Callable) -> dict:
     required = []
 
     for name, param in sig.parameters.items():
+        # Underscore-prefixed parameters are internal (e.g. the service's _definition).
+        if name.startswith("_"):
+            continue
+
         # Get type from hints or default to string
         param_type = hints.get(name, str)
 

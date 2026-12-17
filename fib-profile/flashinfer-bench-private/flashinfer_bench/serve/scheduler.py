@@ -559,6 +559,9 @@ class _GPUWorkerThread(threading.Thread):
                 workload,
                 device=self._device,
                 trace_set_path=trace_set_path,
+                # The merged trace set may span several roots; trace_set_path is only
+                # the primary one, so hand over the definition instead of a reload.
+                _definition=self._trace_set.definitions[task.definition_name],
                 set=task.ncu_set,
                 sections=task.ncu_sections,
                 metrics=task.ncu_metrics,
@@ -598,6 +601,9 @@ class _GPUWorkerThread(threading.Thread):
                 workload,
                 device=self._device,
                 trace_set_path=trace_set_path,
+                # The merged trace set may span several roots; trace_set_path is only
+                # the primary one, so hand over the definition instead of a reload.
+                _definition=self._trace_set.definitions[task.definition_name],
                 sanitizer_types=task.sanitizer_types,  # type: ignore[arg-type]
                 sanitizer_path=task.sanitizer_path,
                 timeout=task.sanitizer_timeout,
@@ -640,6 +646,9 @@ class _GPUWorkerThread(threading.Thread):
                 workload,
                 device=self._device,
                 trace_set_path=trace_set_path,
+                # The merged trace set may span several roots; trace_set_path is only
+                # the primary one, so hand over the definition instead of a reload.
+                _definition=self._trace_set.definitions[task.definition_name],
                 sanitizer_types=task.sanitizer_types,  # type: ignore[arg-type]
                 sanitizer_path=task.sanitizer_path,
                 timeout=task.sanitizer_timeout,
