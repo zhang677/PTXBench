@@ -409,3 +409,25 @@ def test_rewind_check_is_codex_only(batch):
     save_codex_session(batch, 'claude', snapshot_offset=None)
     assert launcher.launch(batch.config) == 0
     assert batch.started == ['claude']
+
+
+@pytest.mark.parametrize("inputs,expected", [(7199, "completed"), (7200, "budget_exhausted")])
+def test_persistent_weighted_budget_on_resume_and_exit(batch, inputs, expected):
+    batch.config["agent"] = "codex-persistent"
+    batch.add("resume", events=[{
+        "event": "result", "source": "codex_app_server",
+        "result": {"usage": {"input_tokens": inputs, "output_tokens": 100}},
+    }])
+    batch.add("exhausted")
+    for run_id, previous in [("resume", 5000), ("exhausted", 7200)]:
+        batch.registry.update_run(run_id, token_budget_accounting="weighted")
+        batch.registry.update_usage(run_id, {"input_tokens": previous, "output_tokens": 100},
+                                    source_event=1)
+    assert launcher.launch(batch.config) == 0
+    assert batch.started == ["resume"]
+    assert batch.registry.get_run("exhausted")["status"] == "budget_exhausted"
+    record = batch.registry.get_run("resume")
+    assert record["status"] == expected
+    if expected == "budget_exhausted":
+        assert record["budget_crossing"]["process_ended_before_watcher_stop"]
+        assert record["budget_crossing"]["overshoot"] == 0

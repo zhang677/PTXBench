@@ -163,3 +163,50 @@ def test_budget_crossing_during_evaluation_preserves_inflight_turn(registry, mon
     assert registry.canonical_turn_count("run") == 1
     assert registry.last_canonical_total("run") == 95
     assert registry.get_run("run")["budget_crossing"]["overshoot"] == 10
+
+
+@pytest.mark.parametrize("status", ["running", "completed"])
+def test_weighted_budget_tracks_fractional_usage_and_raw_total(registry, status, capsys):
+    registry.update_run("run", status=status, token_budget_accounting="weighted")
+    usage = {"input_tokens": 639, "output_tokens": 20, "cache_read_tokens": 500, "thinking_tokens": 5}
+    registry.update_usage("run", usage, source_event=1)
+    watch(registry)
+    assert registry.get_run("run")["status"] == status
+    launcher.print_status(registry.root)
+    assert "99.875/100" in capsys.readouterr().out
+
+    registry.update_usage("run", dict(usage, input_tokens=641), source_event=2)
+    watch(registry)
+    record = registry.get_run("run")
+    assert record["status"] == "budget_exhausted"
+    crossing = record["budget_crossing"]
+    assert crossing["budget_tokens"] == 100.125
+    assert crossing["overshoot"] == 0.125
+    assert crossing["total_tokens"] == registry.usage_snapshot("run")["usage"]["total_tokens"] == 661
+    assert crossing.get("reconciled_after_process_exit", False) == (status == "completed")
+
+
+def test_default_budget_uses_input_plus_output(registry):
+    assert registry.get_run("run")["token_budget_accounting"] == "default"
+    registry.update_usage("run", {"input_tokens": 80, "output_tokens": 20, "total_tokens": 110},
+                          source_event=1)
+    watch(registry)
+    crossing = registry.get_run("run")["budget_crossing"]
+    assert crossing["budget_tokens"] == 100
+    assert crossing["overshoot"] == 0
+    assert crossing["total_tokens"] == 110
+
+
+def test_weighted_crossing_waits_for_matching_raw_checkpoint(registry):
+    registry.update_run("run", token_budget_accounting="weighted")
+    # The previous evaluation's raw total exceeds the new weighted charge.
+    with gateway(registry) as client:
+        registry.update_usage("run", {"input_tokens": 400}, source_event=1)
+        assert submit(client, registry, "first").status_code == 200
+        registry.update_usage("run", {"input_tokens": 800}, source_event=2)
+        token_watcher.watch_once(registry, tool_start_grace=60)
+        assert registry.get_run("run")["status"] == "running"
+        assert submit(client, registry, "second").status_code == 200
+        assert registry.last_canonical_total("run") == 800
+        token_watcher.watch_once(registry, tool_start_grace=60)
+        assert registry.get_run("run")["status"] == "budget_exhausted"

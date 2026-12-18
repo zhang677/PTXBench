@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .models import normalized_usage
 from .registry import Registry, TERMINAL_STATES
+from .token_budget import budget_crossing
 from .util import FileLockUnavailable, file_lock, utc_now
 
 
@@ -158,18 +159,10 @@ def watch_once(
             max_turns is not None and canonical_turns == int(max_turns)
         )
         if record["status"] in TERMINAL_STATES:
-            if (
-                record["status"] != "budget_exhausted"
-                and usage["total_tokens"] >= int(record["token_budget"])
-            ):
-                crossing = record.get("budget_crossing") or {
-                    "observed_at": utc_now(),
-                    "total_tokens": usage["total_tokens"],
-                    "budget": record["token_budget"],
-                    "overshoot": usage["total_tokens"] - int(record["token_budget"]),
-                    "canonical_turns": canonical_turns,
-                    "reconciled_after_process_exit": True,
-                }
+            crossing = budget_crossing(
+                record, usage, canonical_turns, reconciled_after_process_exit=True
+            )
+            if record["status"] != "budget_exhausted" and crossing:
                 record = registry.update_run(
                     record["run_id"],
                     status="budget_exhausted",
@@ -197,16 +190,9 @@ def watch_once(
         all_terminal = False
         if record["status"] != "running":
             continue
-        if usage["total_tokens"] >= int(record["token_budget"]):
-            crossing = record.get("budget_crossing")
-            if not crossing:
-                crossing = {
-                    "observed_at": utc_now(),
-                    "total_tokens": usage["total_tokens"],
-                    "budget": record["token_budget"],
-                    "overshoot": usage["total_tokens"] - int(record["token_budget"]),
-                    "canonical_turns": canonical_turns,
-                }
+        crossing = budget_crossing(record, usage, canonical_turns)
+        if crossing:
+            if not record.get("budget_crossing"):
                 record = registry.update_run(record["run_id"], budget_crossing=crossing)
             active_action = _has_active_action(record)
             canonical_total = registry.last_canonical_total(record["run_id"])

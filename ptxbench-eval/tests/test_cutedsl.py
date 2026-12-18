@@ -391,3 +391,37 @@ def test_triton_preflight_accepts_example_and_labels_shortcuts():
     assert validation_error(example.read_text(), language="Triton") is None
     feedback = validation_error("import torch\ndef run(A, B, C): torch.mm(A, B, out=C)", language="Triton")
     assert "Triton" in feedback and "torch.mm" in feedback
+
+
+def test_prepare_token_budget_accounting(tmp_path):
+    write_inputs(tmp_path)
+    settings = config(tmp_path)
+    settings.update(token_budget_accounting="weighted", max_turns=9)
+    registry = prepare(settings)
+    for run in settings["runs"]:
+        record = registry.get_run(run["run_id"])
+        assert record["token_budget_accounting"] == "weighted"
+        assert record["token_budget"] == settings["token_budget"]
+        assert record["max_turns"] == 9
+    _registry_for_launch(settings)
+    registry.update_run("exp_000", token_budget_accounting="default")
+    for check in (prepare, _registry_for_launch):
+        with pytest.raises(ValueError, match="different token_budget_accounting"):
+            check(settings)
+
+
+@pytest.mark.parametrize("invalid", [None, "unknown", 1, []])
+def test_prepare_rejects_invalid_budget_mode(tmp_path, invalid):
+    settings = config(tmp_path)
+    with pytest.raises(ValueError, match="token_budget_accounting"):
+        prepare(dict(settings, token_budget_accounting=invalid))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("token_budget", 100), ("token_budget_accounting", "weighted"), ("max_turns", 3),
+])
+def test_reject_per_run_budget_overrides(tmp_path, key, value):
+    settings = config(tmp_path)
+    settings["runs"][1][key] = value
+    with pytest.raises(ValueError, match=f"{key} is experiment-wide"):
+        prepare(settings)

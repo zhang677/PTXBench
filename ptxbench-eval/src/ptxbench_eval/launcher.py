@@ -24,11 +24,17 @@ from .feedback import BLIND_REFINEMENT_PROMPT, feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
 from .task_view import agent_task_payload, task_view_from_config, validate_task_view
+from .token_budget import budget_crossing, budget_tokens, validate_token_budget_accounting
 from .util import append_jsonl, atomic_write_json, json_digest, read_json, utc_now
 
 
 def resolve_run_options(config: dict[str, Any]) -> dict[str, Any]:
-    """Apply an optional shared context tag without changing feedback or budgets."""
+    """Validate experiment-wide limits and apply an optional shared context tag."""
+    validate_token_budget_accounting(config.get("token_budget_accounting", "default"))
+    for run in config.get("runs") or []:
+        for key in ("token_budget", "token_budget_accounting", "max_turns"):
+            if key in run:
+                raise ValueError(f"{key} is experiment-wide and must be set at the top level")
     if "prompt_tag" not in config:
         return config
     tag = _required_config_string(config, "prompt_tag")
@@ -748,6 +754,7 @@ Keep optimizing after correctness.
 
 def prepare(config: dict[str, Any]) -> Registry:
     config = resolve_run_options(config)
+    accounting = config.get("token_budget_accounting", "default")
     validate_language_contract(config)
     cutedsl_source = _cutedsl_source(config)
     feedback_style = feedback_style_from_config(config)
@@ -825,6 +832,8 @@ def prepare(config: dict[str, Any]) -> Registry:
         context_sources = _prompt_context_sources(prompt_tag, hub, prompt_root)
         if registry.run_path(run_id).exists():
             existing = registry.get_run(run_id)
+            if existing.get("token_budget_accounting", "default") != accounting:
+                raise ValueError(f"existing run {run_id} has a different token_budget_accounting")
             if existing.get("task_view", "full") != task_view:
                 raise ValueError(f"existing run {run_id} has a different task_view; use a new experiment_root")
             if existing.get("feedback_style", "default") != feedback_style:
@@ -993,8 +1002,9 @@ def prepare(config: dict[str, Any]) -> Registry:
             run_id=run_id,
             manifest=manifest.data,
             agent_prompt=prompt,
-            token_budget=int(run.get("token_budget", config["token_budget"])),
-            max_turns=run.get("max_turns", config.get("max_turns")),
+            token_budget=int(config["token_budget"]),
+            token_budget_accounting=accounting,
+            max_turns=config.get("max_turns"),
             harness=harness,
             model=config["model"],
             prompt_tag=prompt_tag,
@@ -1032,6 +1042,7 @@ def _validate_agent_task(
 def _registry_for_launch(config: dict[str, Any]) -> Registry:
     """Reuse a prepared, config-identical experiment without re-querying it."""
     config = resolve_run_options(config)
+    accounting = config.get("token_budget_accounting", "default")
 
     validate_language_contract(config)
     cutedsl_source = _cutedsl_source(config)
@@ -1073,6 +1084,8 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
             )
         snapshot = WorkloadManifest.parse(read_json(registry.manifest_path(run_id)))
         run_record = registry.get_run(run_id)
+        if run_record.get("token_budget_accounting", "default") != accounting:
+            raise ValueError(f"prepared run {run_id} has a different token_budget_accounting")
         if (run_record.get("artifact_provenance") or {}).get("cutedsl_source") != cutedsl_source:
             raise ValueError(f"prepared run {run_id} has different CuTeDSL source")
         if config["language"] in {"cutedsl", "triton"} and (
@@ -1518,11 +1531,15 @@ def _launch_session(
         cancellation.raise_if_cancelled()
     initial_record = registry.get_run(run_id)
     if config.get("agent") in PERSISTENT_AGENTS:
-        usage = registry.usage_snapshot(run_id)["usage"]
-        exhausted = usage["total_tokens"] >= int(initial_record["token_budget"])
+        usage = normalized_usage(registry.usage_snapshot(run_id).get("usage"))
+        turns = registry.canonical_turn_count(run_id)
+        crossing = budget_crossing(initial_record, usage, turns)
         max_turns = initial_record.get("max_turns")
-        if exhausted or (max_turns is not None and registry.canonical_turn_count(run_id) >= max_turns):
-            registry.update_run(run_id, status="budget_exhausted" if exhausted else "turn_limit_exhausted")
+        if crossing:
+            registry.update_run(run_id, status="budget_exhausted", budget_crossing=crossing)
+            return 0
+        if max_turns is not None and turns >= max_turns:
+            registry.update_run(run_id, status="turn_limit_exhausted")
             return 0
     stop_request = initial_record.get("stop_request")
     if isinstance(stop_request, dict):
@@ -1786,17 +1803,11 @@ def _launch_session(
         return returncode or 1
     if current["status"] not in TERMINAL_STATES:
         usage = normalized_usage(registry.usage_snapshot(run_id).get("usage"))
-        exhausted = usage["total_tokens"] >= int(current["token_budget"])
-        crossing = current.get("budget_crossing")
-        if exhausted and not crossing:
-            crossing = {
-                "observed_at": utc_now(),
-                "total_tokens": usage["total_tokens"],
-                "budget": current["token_budget"],
-                "overshoot": usage["total_tokens"] - int(current["token_budget"]),
-                "canonical_turns": registry.canonical_turn_count(run_id),
-                "process_ended_before_watcher_stop": True,
-            }
+        crossing = budget_crossing(
+            current, usage, registry.canonical_turn_count(run_id),
+            process_ended_before_watcher_stop=True,
+        )
+        exhausted = crossing is not None
         if agent == "agy" and not exhausted and returncode == 0:
             completion_validation = _agy_completion_validation(
                 registry,
@@ -1996,10 +2007,10 @@ def print_status(root: Path) -> None:
     registry = Registry(root)
     for path in sorted((registry.root / "runs").glob("*.json")):
         record = read_json(path)
-        usage = registry.usage_snapshot(record["run_id"])["usage"]
+        usage = normalized_usage(registry.usage_snapshot(record["run_id"]).get("usage"))
         print(
             f"{record['run_id']}\t{record['status']}\t"
-            f"{usage['total_tokens']}/{record['token_budget']}\t"
+            f"{budget_tokens(record, usage)}/{record['token_budget']}\t"
             f"turns={registry.canonical_turn_count(record['run_id'])}"
         )
 

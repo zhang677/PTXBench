@@ -51,8 +51,22 @@ evaluations can share one report. The gateway marks repeated checkpoints
 with `reused: true` and logs `usage_checkpoint_reused`. Each new evaluation
 counts as a separate turn, while a replay of a completed action is idempotent.
 
-The token budget is a backstop. The watcher uses the live cumulative total
-to stop the agent, including updates that arrive after an evaluation.
+Set `token_budget`, `token_budget_accounting`, and `max_turns` only at the
+top level of the coding-agent config. Each run gets the same limits and
+tracks its own usage.
+
+| Mode | Tokens charged against the budget |
+| --- | --- |
+| `"default"` (also used when omitted) | `input_tokens + output_tokens` |
+| `"weighted"` | `0.125 * input_tokens + output_tokens` |
+
+For example, 801 input tokens and 20 output tokens use 120.125 tokens in
+weighted mode. Cached input counts once as input. Status and
+`budget_crossing.budget_tokens` show the amount charged. Usage snapshots,
+trajectory checkpoints, and `budget_crossing.total_tokens` retain raw counts.
+
+The watcher stops the agent when cumulative charges reach `token_budget`,
+including updates that arrive after an evaluation.
 An admitted evaluation can finish even if the agent stops. Delayed provider
 reports and the watcher's grace period can cause overshoot. The separate
 agent stream inactivity check still applies.

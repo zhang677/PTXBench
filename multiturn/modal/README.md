@@ -33,6 +33,12 @@ to pin the CLI build and verify the image version. Both `claude-persistent` and
 `codex-persistent` can resume an interrupted run with the same config and
 experiment root.
 
+Coding-agent configs accept `"token_budget_accounting": "weighted"` alongside
+`token_budget` to charge one eighth of each input token and one full output
+token. Omitting the field or setting it to `"default"` counts both in full.
+Set both fields and `max_turns` at the top level. Each run tracks its own
+[usage](../../ptxbench-eval/WORKFLOW.md#evaluation-accounting-and-shutdown).
+
 From a PTXBench checkout, run:
 
 ```bash

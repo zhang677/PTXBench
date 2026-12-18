@@ -11,6 +11,7 @@ from .export_success import export_trajectory
 from .feedback import validate_feedback_style, visible_feedback
 from .models import ContractError, WorkloadManifest, normalized_usage
 from .task_view import agent_task_payload, validate_task_view
+from .token_budget import validate_token_budget_accounting
 from .util import atomic_write_json, file_lock, json_digest, read_json, token_hash, utc_now
 
 
@@ -86,6 +87,7 @@ class Registry:
         harness: str,
         model: str,
         prompt_tag: str,
+        token_budget_accounting: str = "default",
         max_turns: int | None = None,
         artifact_provenance: dict[str, Any] | None = None,
         token: str | None = None,
@@ -94,6 +96,7 @@ class Registry:
     ) -> str:
         feedback_style = validate_feedback_style(feedback_style)
         task_view = validate_task_view(task_view)
+        token_budget_accounting = validate_token_budget_accounting(token_budget_accounting)
         if not run_id or "/" in run_id or ".." in run_id:
             raise ContractError("invalid run_id")
         workload = WorkloadManifest.parse(manifest)
@@ -125,6 +128,7 @@ class Registry:
                 "manifest_digest": workload.digest,
                 "auth_token_sha256": token_hash(token),
                 "token_budget": token_budget,
+                "token_budget_accounting": token_budget_accounting,
                 "max_turns": max_turns,
                 "harness": harness,
                 "model": model,
