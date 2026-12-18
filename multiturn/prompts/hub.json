@@ -289,5 +289,88 @@
   "triton-blackwell-kda-bwd-unified": [
     "triton-blackwell",
     "structural_doc/patterns/kda_bwd_numerical_unified.md"
+  ],
+  "h100-fp8": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/arch_param_h100.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier.h",
+    "structural_doc/headers/tma_bf16_fp8.h",
+    "structural_doc/headers/wgmma_bf16_fp8.h",
+    "structural_doc/document/debug_hints_sm90.md"
+  ],
+  "hopper-conv": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/arch_param_h100.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier.h",
+    "structural_doc/headers/tma_bf16_im2col.h",
+    "structural_doc/headers/wgmma_bf16_im2col.h",
+    "structural_doc/document/debug_hints_sm90.md"
+  ],
+  "hopper-reduce": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/arch_param_h100.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier_push_cluster.h"
+  ],
+  "cuda-hopper-gdn-prefill-direct-unified": [
+    "hopper-no-hint",
+    "structural_doc/patterns/gdn_prefill_direct_unified.md"
+  ],
+  "cuda-hopper-kda-prefill-unified": [
+    "hopper-no-hint",
+    "structural_doc/patterns/kda_prefill_unified.md"
+  ],
+  "cuda-hopper-gdn-bwd-unified": [
+    "hopper-no-hint",
+    "structural_doc/headers/la_bwd_helpers_h100_tf32.h",
+    "structural_doc/patterns/gdn_bwd_numerical_unified.md"
+  ],
+  "cuda-hopper-kda-bwd-unified": [
+    "hopper-no-hint",
+    "structural_doc/headers/la_bwd_helpers_h100_tf32.h",
+    "structural_doc/patterns/kda_bwd_numerical_unified.md"
+  ],
+  "triton-hopper-gdn-prefill-direct-unified": [
+    "triton-hopper",
+    "structural_doc/patterns/gdn_prefill_direct_unified.md"
+  ],
+  "triton-hopper-kda-prefill-unified": [
+    "triton-hopper",
+    "structural_doc/patterns/kda_prefill_unified.md"
+  ],
+  "triton-hopper-gdn-bwd-unified": [
+    "triton-hopper",
+    "structural_doc/patterns/gdn_bwd_numerical_unified.md"
+  ],
+  "triton-hopper-kda-bwd-unified": [
+    "triton-hopper",
+    "structural_doc/patterns/kda_bwd_numerical_unified.md"
+  ],
+  "blackwell-fp8": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/ptx_knowledge_sm100_plus.md",
+    "structural_doc/document/arch_param_b200.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier.h",
+    "structural_doc/headers/tma_bf16_sm100_fp8.h",
+    "structural_doc/headers/umma_bf16_fp8.h"
+  ],
+  "blackwell-conv": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/ptx_knowledge_sm100_plus.md",
+    "structural_doc/document/arch_param_b200.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier.h",
+    "structural_doc/headers/tma_bf16_sm100_im2col.h",
+    "structural_doc/headers/umma_bf16_im2col.h"
+  ],
+  "blackwell-reduce": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/ptx_knowledge_sm100_plus.md",
+    "structural_doc/document/arch_param_b200.md",
+    "structural_doc/headers/simt.h",
+    "structural_doc/headers/barrier_push_cluster.h"
   ]
 }
