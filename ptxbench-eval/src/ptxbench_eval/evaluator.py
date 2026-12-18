@@ -43,7 +43,7 @@ class Evaluator:
         max_replays: int = 2,
         max_profile_recoveries: int = 1,
         recovery_gate: ProfileRecoveryGate | None = None,
-        usage_wait_timeout: float = 20.0,
+        usage_wait_timeout: float | None = None,  # Legacy keyword, no longer used.
         feedback_style: str = "default",
     ):
         self.feedback_style = validate_feedback_style(feedback_style)
@@ -60,7 +60,6 @@ class Evaluator:
         self.max_replays = max_replays
         self.max_profile_recoveries = max_profile_recoveries
         self.recovery_gate = recovery_gate
-        self.usage_wait_timeout = usage_wait_timeout
 
     def evaluate(self, payload: dict[str, Any], token: str) -> dict[str, Any]:
         run_id = str(payload.get("run_id") or "")
@@ -103,9 +102,6 @@ class Evaluator:
                 existing = read_json(result_path)
                 if isinstance(existing, dict) and existing.get("state") == "completed":
                     return self._replay_response(existing, log)
-                previous_checkpoint = self.registry.last_canonical_usage_checkpoint(
-                    run_id
-                )
                 self.registry.begin_action(run_id, action_id)
                 try:
                     log.emit("evaluation_admitted", feedback_style=self.feedback_style)
@@ -115,37 +111,13 @@ class Evaluator:
                         source_sha256=hashlib.sha256(source.encode()).hexdigest(),
                         feedback_style=self.feedback_style,
                     )
-                    try:
-                        usage_snapshot = self.registry.wait_for_new_usage(
-                            run_id,
-                            after_source_event=previous_checkpoint.get("source_event"),
-                            after_updated_at=previous_checkpoint.get(
-                                "checkpoint_updated_at"
-                            ),
-                            timeout=self.usage_wait_timeout,
-                        )
-                    except TimeoutError as exc:
-                        current_snapshot = self.registry.usage_snapshot(run_id)
-                        details = {
-                            "scope": "evaluation_checkpoint",
-                            "timeout_seconds": self.usage_wait_timeout,
-                            "last_committed_source_event": previous_checkpoint.get(
-                                "source_event"
-                            ),
-                            "last_committed_updated_at": previous_checkpoint.get(
-                                "checkpoint_updated_at"
-                            ),
-                            "current_source_event": current_snapshot.get("source_event"),
-                            "current_updated_at": current_snapshot.get("updated_at"),
-                        }
-                        log.emit("usage_checkpoint_stalled", **details)
-                        self.registry.request_stop(
-                            run_id,
-                            reason="usage_stream_stalled",
-                            details=details,
-                        )
-                        raise EvaluationInfrastructureError(str(exc)) from exc
-                    log.emit("usage_checkpoint_acquired", usage_snapshot=usage_snapshot)
+                    usage_snapshot = self.registry.usage_at_request(run_id)
+                    if usage_snapshot is None:
+                        log.emit("usage_checkpoint_unavailable")
+                    else:
+                        if usage_snapshot.get("reused"):
+                            log.emit("usage_checkpoint_reused", source_event=usage_snapshot["source_event"])
+                        log.emit("usage_checkpoint_acquired", usage_snapshot=usage_snapshot)
                     response = self._evaluate_bound(
                         record=record,
                         manifest=manifest,
@@ -188,7 +160,7 @@ class Evaluator:
         payload: dict[str, Any],
         source: str,
         log: RawEventLog,
-        usage_snapshot: dict[str, Any],
+        usage_snapshot: dict[str, Any] | None,
     ) -> dict[str, Any]:
         language = manifest.data["language"]
         is_python = language in {"cutedsl", "triton"}
@@ -351,7 +323,7 @@ class Evaluator:
             "returncode": 0 if all_passed else 1,
             "replay_count": replay_count,
             "recovery_count": recovery_count,
-            "cumulative_usage_at_kernel_request": usage_snapshot["usage"],
+            "cumulative_usage_at_kernel_request": usage_snapshot["usage"] if usage_snapshot else None,
             "idempotent_replay": False,
         }
 

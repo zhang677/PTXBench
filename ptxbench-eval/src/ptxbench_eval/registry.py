@@ -4,7 +4,6 @@ import hmac
 import hashlib
 import logging
 import secrets
-import time
 from pathlib import Path
 from typing import Any
 
@@ -151,7 +150,7 @@ class Registry:
                     "schema_version": 1,
                     "run_id": run_id,
                     "semantics": "run_cumulative_provider_reported",
-                    "provider_reported": True,
+                    "provider_reported": False,
                     "usage": normalized_usage({}),
                     "updated_at": now,
                     "source_event": None,
@@ -260,6 +259,13 @@ class Registry:
         path = self.run_path(run_id)
         with file_lock(path.with_suffix(".lock")):
             record = self.get_run(run_id)
+            if record["status"] in TERMINAL_STATES:
+                raise ContractError("run has already finished")
+            # A shell loop can submit again before the watcher observes the
+            # last committed turn. The evaluator holds the per-run action lock.
+            limit = record.get("max_turns")
+            if limit is not None and self.canonical_turn_count(run_id) >= limit:
+                raise ContractError("evaluation turn limit reached")
             actions = list(record.get("active_actions") or [])
             action = {"action_id": action_id, "started_at": utc_now()}
             actions.append(action)
@@ -356,75 +362,19 @@ class Registry:
                 return dict(checkpoint)
         return {}
 
-    def wait_for_new_usage(
-        self,
-        run_id: str,
-        *,
-        after_source_event: str | int | None = None,
-        after_updated_at: str | None = None,
-        timeout: float = 20.0,
-    ) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout
-        stable_since: float | None = None
-        last_identity: tuple[Any, Any] | None = None
-        while True:
-            snapshot = self.usage_snapshot(run_id)
-            source_event = snapshot.get("source_event")
-            updated_at = snapshot.get("updated_at")
-            if self._usage_is_newer(
-                source_event=source_event,
-                updated_at=updated_at,
-                after_source_event=after_source_event,
-                after_updated_at=after_updated_at,
-            ):
-                identity = (source_event, updated_at)
-                if identity != last_identity:
-                    last_identity = identity
-                    stable_since = time.monotonic()
-                elif stable_since is not None and time.monotonic() - stable_since >= 0.25:
-                    return snapshot
-            else:
-                last_identity = None
-                stable_since = None
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"no newer stable provider usage checkpoint available for run {run_id}; "
-                    f"last committed source_event={after_source_event!r}, "
-                    f"current source_event={source_event!r}"
-                )
-            time.sleep(0.05)
-
-    @staticmethod
-    def _usage_is_newer(
-        *,
-        source_event: Any,
-        updated_at: Any,
-        after_source_event: Any,
-        after_updated_at: Any,
-    ) -> bool:
-        if source_event is None:
-            return False
-        if after_source_event is None:
-            if after_updated_at is None:
-                return True
-            return (
-                isinstance(updated_at, str)
-                and isinstance(after_updated_at, str)
-                and updated_at > after_updated_at
-            )
-        if isinstance(source_event, int) and isinstance(after_source_event, int):
-            return source_event > after_source_event
-        return (
-            source_event != after_source_event
-            and isinstance(updated_at, str)
-            and (
-                after_updated_at is None
-                or (
-                    isinstance(after_updated_at, str)
-                    and updated_at > after_updated_at
-                )
-            )
-        )
+    def usage_at_request(self, run_id: str) -> dict[str, Any] | None:
+        """Capture the latest atomic snapshot, even if several requests share it."""
+        snapshot = self.usage_snapshot(run_id)
+        # The zero-filled initial registry is not a provider measurement.
+        if snapshot.get("source_event") is None or not snapshot.get("provider_reported"):
+            return None
+        previous = self.last_canonical_usage_checkpoint(run_id)
+        if (
+            snapshot["source_event"] == previous.get("source_event")
+            and snapshot["updated_at"] == previous.get("checkpoint_updated_at")
+        ):
+            snapshot["reused"] = True
+        return snapshot
 
     def append_turn(
         self,
@@ -436,7 +386,7 @@ class Registry:
         traces: list[dict[str, Any]] | None,
         all_passed: bool,
         min_speedup: float,
-        usage_snapshot: dict[str, Any],
+        usage_snapshot: dict[str, Any] | None,
         replay_count: int,
         recovery_count: int = 0,
     ) -> None:
@@ -451,15 +401,18 @@ class Registry:
                     self._export_success(run_id, trajectory, run["manifest"]["language"])
                     return
             turn_idx = self.canonical_turn_count(run_id)
-            usage = normalized_usage(usage_snapshot.get("usage"))
-            checkpoint = {
-                "schema_version": 1,
-                "semantics": "run_cumulative_at_kernel_request",
-                "provider_reported": True,
-                **usage,
-                "checkpoint_updated_at": usage_snapshot.get("updated_at"),
-                "source_event": usage_snapshot.get("source_event"),
-            }
+            checkpoint = None
+            if usage_snapshot:
+                checkpoint = {
+                    "schema_version": 1,
+                    "semantics": "run_cumulative_at_kernel_request",
+                    "provider_reported": True,
+                    **normalized_usage(usage_snapshot.get("usage")),
+                    "checkpoint_updated_at": usage_snapshot.get("updated_at"),
+                    "source_event": usage_snapshot.get("source_event"),
+                }
+                if usage_snapshot.get("reused"):
+                    checkpoint["reused"] = True
             assistant = {
                 "role": "assistant",
                 "content": f"```cpp\n{source}\n```",

@@ -42,6 +42,28 @@ and host-key files are obtained from the assignment. The input JSON is never
 rewritten; resolved configs and ownership/cleanup evidence go under
 `experiment_root/attempts/`.
 
+## Evaluation accounting and shutdown
+
+For every harness, the gateway reads the latest cumulative usage once when
+an evaluation starts. It never waits for another usage event. Before the first
+provider report, `cumulative_usage_at_kernel_request` is `null`. Multiple
+evaluations can share one report. The gateway marks repeated checkpoints
+with `reused: true` and logs `usage_checkpoint_reused`. Each new evaluation
+counts as a separate turn, while a replay of a completed action is idempotent.
+
+The token budget is a backstop. The watcher uses the live cumulative total
+to stop the agent, including updates that arrive after an evaluation.
+An admitted evaluation can finish even if the agent stops. Delayed provider
+reports and the watcher's grace period can cause overshoot. The separate
+agent stream inactivity check still applies.
+
+After agent exit, the token watcher waits for the gateway to release the
+run's evaluation lock before clearing abandoned actions on terminal runs.
+Once all workers exit, the launcher allows up to 1,000 seconds for the watcher
+to finish. Persistent agents can override this with
+`codex_persistent.drain_timeout_seconds`. If the deadline expires, the launcher
+stops the watcher and reports an error so the GPU owner can clean up.
+
 ## Persistent Codex capacity recovery
 
 ```json

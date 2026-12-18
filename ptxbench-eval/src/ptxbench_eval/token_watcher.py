@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from .models import normalized_usage
 from .registry import Registry, TERMINAL_STATES
-from .util import utc_now
+from .util import FileLockUnavailable, file_lock, utc_now
 
 
 def _age_seconds(timestamp: str) -> float:
@@ -83,6 +84,28 @@ def _has_active_action(record: dict) -> bool:
         if isinstance(active_actions, list)
         else bool(record.get("active_action"))
     )
+
+
+def _clear_abandoned_actions(registry: Registry, run_id: str) -> bool:
+    # The gateway may still be committing feedback after the agent exits.
+    # It holds this lock from before begin_action through end_action.
+    try:
+        with file_lock(registry.run_action_lock_path(run_id), blocking=False):
+            record = registry.get_run(run_id)
+            process = record.get("process") or {}
+            if record["status"] not in TERMINAL_STATES or (
+                process.get("pid") and not process.get("ended_at")
+                and process.get("returncode") is None
+            ):
+                return False
+            if _has_active_action(record):
+                logging.getLogger(__name__).warning(
+                    "Clearing abandoned evaluation actions for terminal run %s", run_id
+                )
+                registry.set_active_action(run_id, None)
+            return True
+    except FileLockUnavailable:
+        return False
 
 
 def _last_activity_at(
@@ -168,7 +191,7 @@ def watch_once(
                     status="turn_limit_exhausted",
                     turn_limit_crossing=crossing,
                 )
-            if _has_active_action(record):
+            if _has_active_action(record) and not _clear_abandoned_actions(registry, record["run_id"]):
                 all_terminal = False
             continue
         all_terminal = False

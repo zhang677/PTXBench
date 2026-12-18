@@ -138,9 +138,7 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except TimeoutError as exc:
-            raise HTTPException(status_code=503, detail=f"usage checkpoint unavailable: {exc}") from exc
-        except EvaluationInfrastructureError as exc:
+        except (EvaluationInfrastructureError, TimeoutError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return app

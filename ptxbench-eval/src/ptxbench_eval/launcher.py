@@ -19,7 +19,7 @@ import requests
 from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
-from .codex_persistent_runner import PERSISTENT_AGENTS, unsnapshotted_session
+from .codex_persistent_runner import CapacitySettings, PERSISTENT_AGENTS, unsnapshotted_session
 from .feedback import BLIND_REFINEMENT_PROMPT, feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
@@ -753,7 +753,6 @@ def prepare(config: dict[str, Any]) -> Registry:
     feedback_style = feedback_style_from_config(config)
     task_view = task_view_from_config(config)
     agent = _agent_kind(config)
-    from .codex_persistent_runner import CapacitySettings
     CapacitySettings.from_config(config)
     add_goal_command = _add_goal_command(config, agent)
     codex_use_mcp = _codex_use_mcp(config)
@@ -1459,17 +1458,24 @@ def _stop_agent_containers(runs: list[dict[str, Any]]) -> None:
 
 
 def _finish_token_watcher(
-    watcher: subprocess.Popen, *, launch_error: BaseException | None
+    watcher: subprocess.Popen, *, launch_error: BaseException | None, timeout: float
 ) -> None:
     if launch_error is None:
-        watcher.wait()
-        return
+        # All agent workers have exited. Give the gateway time to finish
+        # admitted evaluations, but never hold the GPU lease indefinitely.
+        try:
+            watcher.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
     watcher.terminate()
     try:
         watcher.wait(timeout=10)
     except subprocess.TimeoutExpired:
         watcher.kill()
         watcher.wait(timeout=10)
+    if launch_error is None:
+        raise TimeoutError(f"token watcher did not finish within {timeout}s of agent exit")
 
 
 def _agy_refinement(record, validation, result_event, *, delivered):
@@ -1859,6 +1865,7 @@ def launch(config: dict[str, Any]) -> int:
     ]
     if not runnable:
         return 0
+    drain_timeout = CapacitySettings.from_config(config).drain_timeout_seconds
     watcher = subprocess.Popen(
         [
             sys.executable,
@@ -1943,7 +1950,7 @@ def launch(config: dict[str, Any]) -> int:
         launch_error = exc
         _stop_agent_containers(runnable)
     finally:
-        _finish_token_watcher(watcher, launch_error=launch_error)
+        _finish_token_watcher(watcher, launch_error=launch_error, timeout=drain_timeout)
     if (isinstance(cancellation.error, _ModelCapacityError)
             and config.get("agent") in PERSISTENT_AGENTS):
         from .codex_persistent_runner import CAPACITY_EXIT, save_json
