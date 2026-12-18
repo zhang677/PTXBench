@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -18,7 +19,7 @@ import requests
 from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
-from .codex_persistent_runner import PERSISTENT_AGENTS
+from .codex_persistent_runner import PERSISTENT_AGENTS, unsnapshotted_session
 from .feedback import feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
@@ -432,6 +433,31 @@ for complete feedback. Never try to invoke `ptxbench-eval` through a shell.
 def _agent_home(registry: Registry, run_id: str, agent: str) -> Path:
     directory = {"agy": "antigravity_home", "claude-persistent": "claude_home"}.get(agent, "codex_home")
     return registry.root / directory / run_id
+
+
+def _unsnapshotted_codex_session(
+    registry: Registry, run_id: str, record: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Prelaunch failure record when resuming the run's Codex session would rewind it."""
+    started_at = (record.get("process") or {}).get("started_at")
+    stale = unsnapshotted_session(
+        _agent_home(registry, run_id, "codex-persistent") / "persistent",
+        datetime.fromisoformat(started_at).timestamp() if started_at else None,
+    )
+    if stale is None:
+        return None
+    return {
+        "kind": "codex_session_not_snapshotted",
+        "scope": "prelaunch",
+        "observed_at": utc_now(),
+        "message": (
+            f"{run_id}: the previous attempt (started {started_at}) left Codex thread "
+            f"{stale['thread_id']} without a snapshot taken after it started, so it was killed "
+            "hard; resuming would rewind the conversation behind /workspace and the recorded "
+            "evaluations. Refusing to resume."
+        ),
+        **stale,
+    }
 
 
 def _agent_credential_env(agent: str) -> str | None:
@@ -1440,6 +1466,11 @@ def _launch_one(
             },
         )
         return 1
+    if config.get("agent") == "codex-persistent":
+        stale = _unsnapshotted_codex_session(registry, run_id, initial_record)
+        if stale is not None:
+            registry.update_run(run_id, status="infra_failed", failure=stale)
+            return 1
     agent = _agent_kind(config)
     disable_web = _disable_web(config)
     agent_auth = _agent_auth(config, agent)

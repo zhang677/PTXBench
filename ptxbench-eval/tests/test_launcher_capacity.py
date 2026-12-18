@@ -356,3 +356,56 @@ def test_first_resumed_non_capacity_failure_does_not_start_siblings(batch):
     with pytest.raises(RuntimeError, match='first resumed Codex run failed'):
         launcher.launch(batch.config)
     assert batch.started == ['first']
+
+
+def save_codex_session(batch, run_id, *, thread_id='thread-1', snapshot_offset=None):
+    """Give run_id a previous attempt and a saved Codex session; snapshot_offset is seconds after its start."""
+    from datetime import datetime, timezone
+    started = datetime(2026, 12, 17, 12, tzinfo=timezone.utc)
+    batch.registry.update_run(run_id, process={'pid': 1, 'container_name': 'old', 'started_at': started.isoformat()})
+    state = batch.registry.root / 'codex_home' / run_id / 'persistent'
+    state.mkdir(parents=True)
+    (state / 'session.json').write_text(json.dumps({'thread_id': thread_id, 'submitted': True}))
+    if snapshot_offset is not None:
+        (state / 'snapshot.json').write_text(json.dumps(
+            {'directory': 'snapshot-x', 'saved_at': started.timestamp() + snapshot_offset}))
+
+
+@pytest.mark.parametrize('snapshot_offset', [None, -60])
+def test_persistent_codex_refuses_to_rewind_a_hard_killed_session(batch, snapshot_offset):
+    batch.config['agent'] = 'codex-persistent'
+    batch.config['max_parallel'] = 1
+    batch.add('killed')
+    batch.add('other')
+    save_codex_session(batch, 'killed', snapshot_offset=snapshot_offset)
+    assert launcher.launch(batch.config) == 1
+    assert batch.started == ['other']
+    record = batch.registry.get_run('killed')
+    assert record['status'] == 'infra_failed'
+    failure = record['failure']
+    assert failure['kind'] == 'codex_session_not_snapshotted'
+    assert failure['thread_id'] == 'thread-1'
+    assert failure['snapshot_saved_at'] == (None if snapshot_offset is None else failure['attempt_started_at'] - 60)
+    assert 'Refusing to resume' in failure['message']
+
+
+@pytest.mark.parametrize('session', [
+    {'snapshot_offset': 30},                      # clean exit: snapshot taken after the attempt started
+    {'thread_id': None, 'snapshot_offset': None},  # killed before Codex created a thread: nothing to rewind
+])
+def test_persistent_codex_resumes_snapshotted_or_threadless_sessions(batch, session):
+    batch.config['agent'] = 'codex-persistent'
+    batch.add('resumed')
+    save_codex_session(batch, 'resumed', **session)
+    assert launcher.launch(batch.config) == 0
+    assert batch.started == ['resumed']
+
+
+def test_rewind_check_is_codex_only(batch):
+    batch.config['agent'] = 'claude-persistent'
+    batch.config['claude_auth_file'] = str(batch.registry.root / 'token')
+    (batch.registry.root / 'token').write_text('sk-ant-oat01-test')
+    batch.add('claude')
+    save_codex_session(batch, 'claude', snapshot_offset=None)
+    assert launcher.launch(batch.config) == 0
+    assert batch.started == ['claude']

@@ -230,6 +230,27 @@ def snapshot_home(state_directory: Path, codex_directory: Path):
         shutil.rmtree(state_directory / previous)
 
 
+def unsnapshotted_session(state_directory: Path, attempt_started_at: float | None) -> dict | None:
+    """Why resuming this Codex session would silently rewind it, or None when it is safe.
+
+    CODEX_HOME lives in container tmpfs and reaches the host only through the snapshot taken when
+    the runner exits. If the previous attempt (started at attempt_started_at) left a resumable thread
+    but no snapshot taken after it started, it was killed hard (SIGKILL, OOM, host crash): resuming
+    would restore an older snapshot, or none, while /workspace and the recorded evaluations are newer.
+    """
+    session = state_directory / "session.json"
+    if attempt_started_at is None or not session.is_file():
+        return None
+    thread_id = json.loads(session.read_text()).get("thread_id")
+    if not thread_id:
+        return None
+    pointer = state_directory / "snapshot.json"
+    saved_at = json.loads(pointer.read_text()).get("saved_at") if pointer.is_file() else None
+    if isinstance(saved_at, (int, float)) and saved_at >= attempt_started_at:
+        return None
+    return {"thread_id": thread_id, "attempt_started_at": attempt_started_at, "snapshot_saved_at": saved_at}
+
+
 def probe_model(config):
     """One short inference using the same image, login, model, and service tier."""
     from . import launcher
