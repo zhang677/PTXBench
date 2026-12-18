@@ -27,6 +27,7 @@ This repository gives the experiment process and a small set of runnable example
 | `fib-profile/` | GPU profiling service |
 | `multiturn/` | Model loop, CUDA/Triton evaluator tests, prompt registry, and runner |
 | `ptxbench-eval/` | Coding-agent gateway, launcher, agent images, and examples |
+| [`experiments/benchmark/`](experiments/benchmark/) | Modal benchmark scripts |
 | `experiments/prepared/configs/` | One multiturn config example |
 | `experiments/fixit/` | Failed-kernel repair, reasoning, SFT, serving, evaluation |
 | `experiments/kernelgen/` | Correct-kernel reasoning, SFT, serving, evaluation |

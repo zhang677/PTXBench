@@ -21,6 +21,11 @@ build context. When false, those images must already exist locally. The
 multiturn launcher uses `multiturn/run_parallel_v2.py` and its prompt files from
 this repository; its GPU profiling service runs in the Modal sandbox.
 
+For full H100 and B200 benchmarks, see the
+[Claude Code and Codex scripts and configs](../../experiments/README.md#modal-benchmarks).
+For Codex, use a ChatGPT plan login and set `codex_auth_file` to the resulting
+auth file, typically `~/.codex/auth.json`.
+
 For Claude Code, set `agent` to `claude-persistent`, choose a Claude `model` and
 `agent_image`, and point `claude_auth_file` to a file containing the token from
 `claude setup-token`. Keep this file outside the repository. Set `claude_version`

@@ -1,0 +1,241 @@
+{
+  "experiment_root": "~/ptxbench-runs/codex-gpt63-astra-xhigh-triton-h100-modal",
+  "agent": "codex-persistent",
+  "agent_image": "ptxbench-codex:0.179.0",
+  "codex_version": "0.179.0",
+  "model": "gpt-6.3-astra",
+  "effort": "xhigh",
+  "codex_auth_file": "~/.codex/auth.json",
+  "token_budget": 5000000,
+  "max_turns": 9,
+  "codex_use_mcp": false,
+  "disable_web": true,
+  "add_goal_command": false,
+  "feedback_style": "multiturn",
+  "task_view": "multiturn",
+  "max_parallel": 2,
+  "max_profiles": 1,
+  "gateway_url": "http://127.0.0.1:18145",
+  "language": "triton",
+  "triton_example": "../../multiturn/prompts/examples/triton.py",
+  "target_hardware": [
+    "H100"
+  ],
+  "target_speedup": 2.0,
+  "prompt_hub": "../../multiturn/prompts/hub.json",
+  "prompt_files_root": "../../multiturn/prompts/fragments",
+  "gateway_image": "ptxbench-eval-gateway:dev",
+  "print_timeout": "24h",
+  "build_images": true,
+  "status_interval_seconds": 30,
+  "runs": [
+    {
+      "task_id": "gemm_n7168_k5120-p0",
+      "definition": "gemm_n7168_k5120",
+      "workload_uuid": "94920358-01a8-4c5b-9209-3103fd490e94",
+      "run_id": "exp_gemm_n7168_k5120_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "gemm_n7168_k5120-p1",
+      "definition": "gemm_n7168_k5120",
+      "workload_uuid": "94920358-01a8-4c5b-9209-3103fd490e94",
+      "run_id": "exp_gemm_n7168_k5120_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-01"
+    },
+    {
+      "task_id": "gemm_n7168_k5120-p2",
+      "definition": "gemm_n7168_k5120",
+      "workload_uuid": "94920358-01a8-4c5b-9209-3103fd490e94",
+      "run_id": "exp_gemm_n7168_k5120_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-03"
+    },
+    {
+      "task_id": "mha_with_lse_d128-p0",
+      "definition": "mha_with_lse_d128",
+      "workload_uuid": "bc38b351-d595-451b-9153-8e225702e53b",
+      "run_id": "exp_mha_with_lse_d128_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_with_lse_d128-p1",
+      "definition": "mha_with_lse_d128",
+      "workload_uuid": "bc38b351-d595-451b-9153-8e225702e53b",
+      "run_id": "exp_mha_with_lse_d128_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-07"
+    },
+    {
+      "task_id": "mha_with_lse_d128-p2",
+      "definition": "mha_with_lse_d128",
+      "workload_uuid": "bc38b351-d595-451b-9153-8e225702e53b",
+      "run_id": "exp_mha_with_lse_d128_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-08"
+    },
+    {
+      "task_id": "mha_with_lse_d128_causal-p0",
+      "definition": "mha_with_lse_d128_causal",
+      "workload_uuid": "6d2f67a7-225a-4af5-87d3-cbb99b496325",
+      "run_id": "exp_mha_with_lse_d128_causal_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_with_lse_d128_causal-p1",
+      "definition": "mha_with_lse_d128_causal",
+      "workload_uuid": "6d2f67a7-225a-4af5-87d3-cbb99b496325",
+      "run_id": "exp_mha_with_lse_d128_causal_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-07"
+    },
+    {
+      "task_id": "mha_with_lse_d128_causal-p2",
+      "definition": "mha_with_lse_d128_causal",
+      "workload_uuid": "6d2f67a7-225a-4af5-87d3-cbb99b496325",
+      "run_id": "exp_mha_with_lse_d128_causal_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-08"
+    },
+    {
+      "task_id": "mha_bwd_d128-p0",
+      "definition": "mha_bwd_d128",
+      "workload_uuid": "38c3b07c-f006-5f5e-9860-ba214c805a6b",
+      "run_id": "exp_mha_bwd_d128_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_bwd_d128-p1",
+      "definition": "mha_bwd_d128",
+      "workload_uuid": "38c3b07c-f006-5f5e-9860-ba214c805a6b",
+      "run_id": "exp_mha_bwd_d128_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-012"
+    },
+    {
+      "task_id": "mha_bwd_d128-p2",
+      "definition": "mha_bwd_d128",
+      "workload_uuid": "38c3b07c-f006-5f5e-9860-ba214c805a6b",
+      "run_id": "exp_mha_bwd_d128_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-013"
+    },
+    {
+      "task_id": "mha_bwd_d128_causal-p0",
+      "definition": "mha_bwd_d128_causal",
+      "workload_uuid": "c119b3f0-c051-5e96-9c2a-2268d992fe1a",
+      "run_id": "exp_mha_bwd_d128_causal_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_bwd_d128_causal-p1",
+      "definition": "mha_bwd_d128_causal",
+      "workload_uuid": "c119b3f0-c051-5e96-9c2a-2268d992fe1a",
+      "run_id": "exp_mha_bwd_d128_causal_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-012"
+    },
+    {
+      "task_id": "mha_bwd_d128_causal-p2",
+      "definition": "mha_bwd_d128_causal",
+      "workload_uuid": "c119b3f0-c051-5e96-9c2a-2268d992fe1a",
+      "run_id": "exp_mha_bwd_d128_causal_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-013"
+    },
+    {
+      "task_id": "fp8_gemm_nt_1d2d_n4096_k7168-p0",
+      "definition": "fp8_gemm_nt_1d2d_n4096_k7168",
+      "workload_uuid": "9a2b5da2-a4e0-5be6-9dd9-2a7a0eafac93",
+      "run_id": "exp_fp8_gemm_nt_1d2d_n4096_k7168_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_with_lse_d96-p0",
+      "definition": "mha_with_lse_d96",
+      "workload_uuid": "e86112ff-2cd0-4e97-8efb-9ce6356ecb2b",
+      "run_id": "exp_mha_with_lse_d96_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_with_lse_d96-p1",
+      "definition": "mha_with_lse_d96",
+      "workload_uuid": "e86112ff-2cd0-4e97-8efb-9ce6356ecb2b",
+      "run_id": "exp_mha_with_lse_d96_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-07"
+    },
+    {
+      "task_id": "mha_with_lse_d96-p2",
+      "definition": "mha_with_lse_d96",
+      "workload_uuid": "e86112ff-2cd0-4e97-8efb-9ce6356ecb2b",
+      "run_id": "exp_mha_with_lse_d96_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-08"
+    },
+    {
+      "task_id": "mha_bwd_d96-p0",
+      "definition": "mha_bwd_d96",
+      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "run_id": "exp_mha_bwd_d96_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "mha_bwd_d96-p1",
+      "definition": "mha_bwd_d96",
+      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "run_id": "exp_mha_bwd_d96_triton_h100_gpt63_astra_001",
+      "prompt_tag": "triton-hopper-012"
+    },
+    {
+      "task_id": "mha_bwd_d96-p2",
+      "definition": "mha_bwd_d96",
+      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "run_id": "exp_mha_bwd_d96_triton_h100_gpt63_astra_002",
+      "prompt_tag": "triton-hopper-013"
+    },
+    {
+      "task_id": "conv2d_c256_k3-p0",
+      "definition": "conv2d_c256_k3",
+      "workload_uuid": "3454014f-5988-5c70-84cc-ccb702866091",
+      "run_id": "exp_conv2d_c256_k3_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "rmsnorm_h262144_bf16-p0",
+      "definition": "rmsnorm_h262144_bf16",
+      "workload_uuid": "990178eb-55ea-5238-b2f7-9d9f953e40e2",
+      "run_id": "exp_rmsnorm_h262144_bf16_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper"
+    },
+    {
+      "task_id": "gdn_prefill_direct_gates_h96_d128_k_last-p0",
+      "definition": "gdn_prefill_direct_gates_h96_d128_k_last",
+      "workload_uuid": "2ed2bf38-1d1f-5766-a957-fa803024242f",
+      "run_id": "exp_gdn_prefill_direct_gates_h96_d128_k_last_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper-gdn-prefill-direct-unified"
+    },
+    {
+      "task_id": "kda_prefill_h96_d128_k_last-p0",
+      "definition": "kda_prefill_h96_d128_k_last",
+      "workload_uuid": "0951c7c9-9300-51fc-890a-57ea59697703",
+      "run_id": "exp_kda_prefill_h96_d128_k_last_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper-kda-prefill-unified"
+    },
+    {
+      "task_id": "gdn_bwd_h96_d128_k_last-p0",
+      "definition": "gdn_bwd_h96_d128_k_last",
+      "workload_uuid": "be87b4bc-8e7e-5b78-a246-7f0058bc2c58",
+      "run_id": "exp_gdn_bwd_h96_d128_k_last_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper-gdn-bwd-unified"
+    },
+    {
+      "task_id": "kda_bwd_h96_d128_k_last-p0",
+      "definition": "kda_bwd_h96_d128_k_last",
+      "workload_uuid": "a8c9b822-7a5a-523d-a3f4-cd8b2849cec1",
+      "run_id": "exp_kda_bwd_h96_d128_k_last_triton_h100_gpt63_astra_000",
+      "prompt_tag": "triton-hopper-kda-bwd-unified"
+    }
+  ],
+  "dataset": {
+    "mode": "huggingface",
+    "repo_id": "AccRL/accrl-training",
+    "revision": "main",
+    "cache_dir": "/workspace/datasets",
+    "timeout_seconds": 3600
+  },
+  "modal": {
+    "gpu": "H100",
+    "timeout_seconds": 86400,
+    "patch_fla_fp32_state_dot": true
+  }
+}
