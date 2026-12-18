@@ -16,6 +16,7 @@ from .feedback import (
     sanitizer_failure_status,
     sanitizer_traces,
     validate_feedback_style,
+    visible_feedback,
     validation_error,
 )
 from .fibserve import FibServeClient, FibServeError
@@ -322,6 +323,18 @@ class Evaluator:
             replay_count=replay_count,
             recovery_count=recovery_count,
         )
+        # Return only this allowlist to every transport, including idempotent
+        # replay. Full evidence stays in the private trajectory above.
+        if self.feedback_style == "blind":
+            return {
+                "schema_version": 1,
+                "run_id": record["run_id"],
+                "action_id": payload["action_id"],
+                "feedback_style": self.feedback_style,
+                "feedback": visible_feedback(self.feedback_style, feedback),
+                "returncode": 0,
+                "idempotent_replay": False,
+            }
         return {
             "schema_version": 1,
             "run_id": record["run_id"],

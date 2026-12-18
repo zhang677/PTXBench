@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .export_success import export_trajectory
-from .feedback import validate_feedback_style
+from .feedback import validate_feedback_style, visible_feedback
 from .models import ContractError, WorkloadManifest, normalized_usage
 from .task_view import agent_task_payload, validate_task_view
 from .util import atomic_write_json, file_lock, json_digest, read_json, token_hash, utc_now
@@ -473,7 +473,7 @@ class Registry:
             }
             evaluation = {
                 "role": "user",
-                "content": feedback,
+                "content": visible_feedback(feedback_style, feedback),
                 "extra": {
                     "raw_output": feedback,
                     "traces": traces,
@@ -494,7 +494,8 @@ class Registry:
             atomic_write_json(path, trajectory)
             self._export_success(run_id, trajectory, run["manifest"]["language"])
 
-    def set_submission_usage(self, run_id: str, checkpoints: dict[str, dict[str, Any]]) -> int:
+    def set_submission_usage(self, run_id: str, checkpoints: dict[str, dict[str, Any]], *,
+                             unresolved: tuple[str, ...] | list[str] = ()) -> int:
         """Write submission_usage checkpoints next to each turn's request checkpoint; returns actions written."""
         from .submission_usage import CHECKPOINT_KEY
 
@@ -503,13 +504,22 @@ class Registry:
         with file_lock(path.with_suffix(".lock")):
             trajectory = read_json(path)
             written = set()
+            changed = False
             for message in trajectory.get("messages", []):
                 ptxbench = (message.get("extra") or {}).get("ptxbench") or {}
-                checkpoint = checkpoints.get(ptxbench.get("action_id"))
+                action = ptxbench.get("action_id")
+                checkpoint = checkpoints.get(action)
                 if checkpoint is not None:
+                    changed |= ptxbench.get(CHECKPOINT_KEY) != checkpoint
                     ptxbench[CHECKPOINT_KEY] = checkpoint
-                    written.add(ptxbench["action_id"])
-            if written:
+                    written.add(action)
+                elif action in unresolved and CHECKPOINT_KEY in ptxbench:
+                    # Retire a duplicate left by older backfills, but preserve independent
+                    # evidence if this backfill only has a partial rollout.
+                    if ptxbench[CHECKPOINT_KEY] in checkpoints.values():
+                        del ptxbench[CHECKPOINT_KEY]
+                        changed = True
+            if changed:
                 atomic_write_json(path, trajectory)
                 self._export_success(run_id, trajectory, run["manifest"]["language"])
         return len(written)

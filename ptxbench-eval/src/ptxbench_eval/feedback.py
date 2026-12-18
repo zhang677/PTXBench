@@ -4,12 +4,17 @@ import re
 from typing import Any
 
 
-FEEDBACK_STYLES = ("default", "multiturn")
+FEEDBACK_STYLES = ("default", "multiturn", "blind")
+BLIND_REFINEMENT_PROMPT = "Revise the previous kernels to improve correctness and performance."
+
+
+def visible_feedback(style: str, feedback: str) -> str:
+    return BLIND_REFINEMENT_PROMPT if style == "blind" else feedback
 
 
 def validate_feedback_style(value: Any) -> str:
     if not isinstance(value, str) or value not in FEEDBACK_STYLES:
-        raise ValueError("feedback_style must be 'default' or 'multiturn'")
+        raise ValueError(f"feedback_style must be one of {FEEDBACK_STYLES}")
     return value
 
 
@@ -20,6 +25,11 @@ def feedback_style_from_config(config: dict[str, Any]) -> str:
         isinstance(run, dict) and "feedback_style" in run for run in runs
     ):
         raise ValueError("feedback_style is experiment-wide; per-run overrides are not supported")
+    if "feedback_mode" in config or any(
+        isinstance(run, dict) and ("ablation_mode" in run or "feedback_mode" in run)
+        for run in runs or []
+    ):
+        raise ValueError("select feedback with the top-level feedback_style only")
     return style
 
 

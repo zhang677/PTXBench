@@ -1,17 +1,12 @@
 """Codex usage through the model response that submitted each kernel.
 
-`extra.ptxbench.cumulative_usage_at_kernel_request` is the run's usage known when the evaluation started. Codex
-reports a response's usage (`token_count`) only after that response's tool calls return, and the evaluation runs
-inside one of those tool calls, so that checkpoint always leaves out the response that wrote and submitted the
-kernel. On a first kernel it can be 15 of 1049 reasoning tokens. The submitting response's usage does not exist yet
-when the evaluation starts, so it is recorded afterwards from the Codex session rollout:
+`extra.ptxbench.cumulative_usage_at_kernel_request` is the usage known when evaluation starts. This can omit
+the submitting response or include later polling while a request waits in the queue. Instead, use the rollout:
 
   * a response is the rollout items up to its `token_count` event (cumulative `total_token_usage`);
-  * a response submits if one of its tool calls runs `ptxbench-eval <kernel> ...` through `exec_command` (or a
-    legacy shell `function_call`), or calls the MCP `evaluate_kernel` tool;
-  * each evaluation is attributed to the last submitting response that began no later than its
-    `evaluation_started` (+ CLOCK_SLACK_SECONDS for container/gateway clock skew), so tokens spent while it waited
-    in the profiler queue do not count toward it.
+  * match actual command starts in harness_events to the enclosing response. This covers dynamic commands
+    and JavaScript helpers. Keep MCP calls and fall back to literal commands for older logs;
+  * match submissions to evaluations in order, without carrying a prior submission into another evaluation.
 
 Claude Code (agent=claude-persistent) has the same gap: its stream reports a message's usage when the message
 starts. Its session transcript records each API call's final usage, so for Claude a "response" is one API call
@@ -31,6 +26,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any, Iterable
 
 from .models import normalized_usage
@@ -102,21 +98,70 @@ def responses(rollout: Path) -> list[dict[str, Any]]:
     """Responses that made tool calls: when the first submitting call began, and the cumulative usage after them."""
     out: list[dict[str, Any]] = []
     calls: list[tuple[float, bool]] = []
+    mcp = False
     with rollout.open() as stream:
         for line in stream:
             item = json.loads(line)
             payload = item.get("payload") or {}
             if item.get("type") == "response_item" and payload.get("type") in {"custom_tool_call", "function_call"}:
                 calls.append((_timestamp(item["timestamp"]), submits_kernel(payload)))
+                mcp |= str(payload.get("name") or "").endswith("evaluate_kernel")
             elif item.get("type") == "event_msg" and payload.get("type") == "token_count" and payload.get("info"):
                 if calls:
                     submitting = [at for at, submits in calls if submits]
                     out.append({"began_at": submitting[0] if submitting else calls[0][0],
+                                "first_call_at": calls[0][0], "mcp": mcp,
                                 "submits": bool(submitting),
                                 "usage": _usage(payload["info"]["total_token_usage"]),
                                 "rollout_timestamp": item["timestamp"]})
                 calls = []
+                mcp = False
     return out
+
+
+def _command_starts(path: Path) -> list[int]:
+    """Codex logs the expanded shell command even when the rollout only calls a stored helper."""
+    if not path.is_file():
+        return []
+    starts = []
+    with path.open() as stream:
+        for line in stream:
+            event = json.loads(line).get("payload")
+            if not isinstance(event, dict) or event.get("event") != "codex_app_server":
+                continue
+            message = event.get("payload")
+            if not isinstance(message, dict) or message.get("method") != "item/started":
+                continue
+            item = (message.get("params") or {}).get("item") or {}
+            at, command = item.get("startedAtMs"), item.get("command")
+            if item.get("type") != "commandExecution" or not isinstance(at, int):
+                continue
+            if not isinstance(command, str) or "ptxbench-eval" not in command:
+                continue
+            # The app server wraps the unexpanded shell program in /bin/bash -lc '...'.
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                continue
+            if len(argv) == 3 and Path(argv[0]).name in {"bash", "sh", "zsh"} and argv[1] in {"-c", "-lc"}:
+                command = argv[2]
+            if EVAL_COMMAND.search(command):
+                starts.append(at)
+    return sorted(set(starts))
+
+
+def _executed_submissions(found: list[dict[str, Any]], starts: list[int]) -> list[dict[str, Any]]:
+    """Only attribute a command to a unique response, deduplicating overlapping session snapshots."""
+    if not starts:
+        return [r for r in found if r["submits"]]
+    submissions = [r for r in found if r["mcp"]]
+    windows = [(r["first_call_at"], _timestamp(r["rollout_timestamp"]), r) for r in found]
+    for ms in starts:
+        at = ms / 1000
+        matches = [r for begin, end, r in windows if begin <= at <= end]
+        if matches and all(r == matches[0] for r in matches):
+            submissions.append({**matches[0], "began_at": at, "submits": True})
+    return submissions
 
 
 def evaluation_starts(raw_events: Path) -> dict[str, float]:
@@ -177,16 +222,26 @@ def claude_responses(transcripts: Iterable[Path]) -> list[dict[str, Any]]:
     return out
 
 
-def _attribute(found: list[dict[str, Any]], raw_events: Path, provenance) -> tuple[dict[str, dict], list[str]]:
-    """Each evaluation gets the last submitting response that began by its start (plus clock slack)."""
-    found = sorted(found, key=lambda r: r["began_at"])
+def _attribute(found: list[dict[str, Any]], raw_events: Path, provenance, *,
+               consume: bool = False) -> tuple[dict[str, dict], list[str]]:
+    """Match submitted commands to evaluations, allowing for container/gateway clock skew."""
+    found = sorted((r for r in found if r["submits"]), key=lambda r: r["began_at"])
     out, unresolved = {}, []
-    for action, started in sorted(evaluation_starts(raw_events).items(), key=lambda kv: kv[1]):
-        submitting = [r for r in found if r["submits"] and r["began_at"] <= started + CLOCK_SLACK_SECONDS]
+    actions = sorted(evaluation_starts(raw_events).items(), key=lambda kv: kv[1])
+    # Several launches can queue before the first evaluation starts. With a complete
+    # sequence, pair in submission order instead of charging the last launch twice.
+    ordered = consume and len(found) == len(actions) and all(
+        r["began_at"] <= started + CLOCK_SLACK_SECONDS for r, (_, started) in zip(found, actions)
+    )
+    for i, (action, started) in enumerate(actions):
+        submitting = [found[i]] if ordered else [r for r in found if r["began_at"] <= started + CLOCK_SLACK_SECONDS]
         if not submitting:
             unresolved.append(action)
             continue
         response = submitting[-1]
+        if consume and not ordered:
+            # Never silently reuse an old checkpoint when a later submission was missed.
+            found = [r for r in found if r["began_at"] > response["began_at"]]
         out[action] = {"schema_version": 1, "semantics": SEMANTICS, "provider_reported": True,
                        **response["usage"], **provenance(response)}
     return out, unresolved
@@ -195,8 +250,10 @@ def _attribute(found: list[dict[str, Any]], raw_events: Path, provenance) -> tup
 def submission_usage(rollout_files: Iterable[Path], raw_events: Path) -> tuple[dict[str, dict], list[str]]:
     """(action_id -> checkpoint, unresolved action_ids) for one Codex run."""
     found = [r for path in rollout_files for r in responses(path)]
+    harness = raw_events.parent.parent / "harness_events" / raw_events.name
+    found = _executed_submissions(found, _command_starts(harness))
     return _attribute(found, raw_events, lambda r: {
-        "source": "codex_rollout", "response_token_count_at": r["rollout_timestamp"]})
+        "source": "codex_rollout", "response_token_count_at": r["rollout_timestamp"]}, consume=True)
 
 
 def claude_submission_usage(transcripts: Iterable[Path], raw_events: Path) -> tuple[dict[str, dict], list[str]]:
@@ -215,7 +272,7 @@ def record(registry, run_id: str, agent_home: Path, agent: str = "codex") -> dic
         missing = ("no Claude transcript" if claude else "no Codex rollout") if not files else "no raw profile events"
         return {"run_id": run_id, "recorded": 0, "unresolved": [], "skipped": missing}
     checkpoints, unresolved = (claude_submission_usage if claude else submission_usage)(files, raw_events)
-    written = registry.set_submission_usage(run_id, checkpoints)
+    written = registry.set_submission_usage(run_id, checkpoints, unresolved=unresolved if not claude else ())
     return {"run_id": run_id, "recorded": written, "unresolved": unresolved,
             ("transcripts" if claude else "rollouts"): [str(p.relative_to(registry.root)) for p in files]}
 
@@ -242,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     for run_id in run_ids:
         agent = agent_of(run_id) or "codex"
         result = record(registry, run_id, _agent_home(registry, run_id, agent), agent)
+        if not result.get("skipped") and registry.get_run(run_id).get("submission_usage") != result:
+            registry.update_run(run_id, submission_usage=result)
         failed += bool(result["unresolved"] or result.get("skipped"))
         print(json.dumps(result))
     return 1 if failed else 0

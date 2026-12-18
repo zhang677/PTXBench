@@ -20,11 +20,26 @@ from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
 from .codex_persistent_runner import PERSISTENT_AGENTS, unsnapshotted_session
-from .feedback import feedback_style_from_config
+from .feedback import BLIND_REFINEMENT_PROMPT, feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
 from .task_view import agent_task_payload, task_view_from_config, validate_task_view
 from .util import append_jsonl, atomic_write_json, json_digest, read_json, utc_now
+
+
+def resolve_run_options(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply an optional shared context tag without changing feedback or budgets."""
+    if "prompt_tag" not in config:
+        return config
+    tag = _required_config_string(config, "prompt_tag")
+    return dict(config, runs=[dict(run, prompt_tag=tag) for run in config.get("runs", [])])
+
+
+def _iterative_prompt(config: dict[str, Any]) -> bool:
+    """Use the same goal-free instructions in both paper refinement conditions."""
+    return (config.get("feedback_style") in ("multiturn", "blind")
+            and config.get("task_view") == "multiturn"
+            and config.get("add_goal_command") is False and not config.get("target_speedup"))
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -32,7 +47,7 @@ def _load_config(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("experiment config must be a JSON object")
     value["_config_dir"] = str(path.resolve().parent)
-    return value
+    return resolve_run_options(value)
 
 
 def _resolve(config: dict[str, Any], value: str) -> Path:
@@ -628,9 +643,14 @@ def _agent_prompt(
     task_view: str = "full",
     language: str = "cuda",
     cutedsl_version: str | None = None,
+    iterative: bool = False,
 ) -> str:
     task_view = validate_task_view(task_view)
-    goal_instructions = _goal_instructions(target_speedup)
+    goal_instructions = (
+        "Continue iteratively improving the kernel's correctness and performance. "
+        "Submit each complete candidate for evaluation."
+        if iterative else _goal_instructions(target_speedup)
+    )
     if evaluation_via_mcp:
         evaluation_instructions = """Read and edit /workspace/kernel.cu. Submit every candidate by calling the
 `ptxbench-eval` MCP server's `evaluate_kernel` tool. It accepts no arguments
@@ -700,6 +720,16 @@ Use architecture-specific Triton operations to optimize the kernel."""
             "This is a CPU-only agent environment. Triton JIT compilation and GPU execution "
             "happen in the profiling service through the provided evaluator."
         )
+    revision = "Use the returned feedback to revise the implementation."
+    if iterative:
+        revision = "After each submission, revise the implementation."
+        implementation_instructions = implementation_instructions.replace(
+            "Helper headers are listed as individual .h files", "Any supplied helper headers are individual .h files"
+        )
+        evaluation_instructions = evaluation_instructions.rsplit("\n\n", 1)[0] + (
+            "\n\nOnly submit complete kernels. Wait for each response before submitting another "
+            "candidate. Evaluation can take several minutes."
+        )
     return f"""{goal_instructions}
 
 Do not write or edit any code before reading `/opt/ptxbench/workload.json` completely.
@@ -711,12 +741,13 @@ Do not write or edit any code before reading `/opt/ptxbench/workload.json` compl
 Do not use unbounded `tail -f`, `watch`, or infinite polling loops. Use bounded inspection such as `tail -n`, a finite retry loop, or `timeout` so control always returns to you.
 {environment_instructions}
 Do not call the profiling service directly or create an alternative evaluator or benchmark.
-Use the returned feedback to revise the implementation. You can also store positive and negative experiences in `/workspace` to augment yourself.
+{revision} You can also store positive and negative experiences in `/workspace` to augment yourself.
 Keep optimizing after correctness.
 """
 
 
 def prepare(config: dict[str, Any]) -> Registry:
+    config = resolve_run_options(config)
     validate_language_contract(config)
     cutedsl_source = _cutedsl_source(config)
     feedback_style = feedback_style_from_config(config)
@@ -762,6 +793,7 @@ def prepare(config: dict[str, Any]) -> Registry:
             agent,
             _agent_prompt(
                 target_speedup=manifest.data.get("target_speedup"),
+                iterative=_iterative_prompt(config),
                 evaluation_via_mcp=(codex_use_mcp if agent in _CLI_AGENTS else disable_web),
                 task_view=task_view,
                 language=config["language"],
@@ -953,6 +985,8 @@ def prepare(config: dict[str, Any]) -> Registry:
                 )
                 agent_definition.parent.mkdir(parents=True, exist_ok=True)
                 definition = _agy_no_web_agent_definition()
+                if _iterative_prompt(config):
+                    definition = definition.replace("complete feedback", "a response")
                 if config["language"] in {"cutedsl", "triton"}:
                     definition = definition.replace("kernel.cu", "kernel.py")
                 agent_definition.write_text(definition)
@@ -998,6 +1032,7 @@ def _validate_agent_task(
 
 def _registry_for_launch(config: dict[str, Any]) -> Registry:
     """Reuse a prepared, config-identical experiment without re-querying it."""
+    config = resolve_run_options(config)
 
     validate_language_contract(config)
     cutedsl_source = _cutedsl_source(config)
@@ -1250,6 +1285,12 @@ def _agy_completion_validation(
     all_passed = latest_evaluation.get("all_passed") is True
     min_speedup = latest_evaluation.get("min_speedup")
     record = registry.get_run(run_id)
+    prior = record.get("agy_continuations", [])
+    if prior and canonical_turns <= prior[-1]["after_turn"]:
+        return {**base, "valid": False, "reason": "no_new_submission"}
+    if record.get("feedback_style") == "blind":
+        # A blind agent cannot infer correctness or speedup from the receipt.
+        return {**base, "valid": True, "reason": "blind_submission"}
     target_speedup = (record.get("manifest") or {}).get("target_speedup")
     evaluation = {
         **base,
@@ -1431,10 +1472,37 @@ def _finish_token_watcher(
         watcher.wait(timeout=10)
 
 
+def _agy_refinement(record, validation, result_event, *, delivered):
+    """Continue only a clean voluntary exit that advanced this conversation."""
+    if (not record.get("max_turns") or not delivered or record.get("stop_request")
+            or validation["reason"] not in ("blind_submission", "goal_met", "latest_evaluator_result_incorrect")):
+        return None
+    prior = record.get("agy_continuations", [])
+    turns = validation["canonical_turns"]
+    conversation = result_event["result"].get("conversation_id")
+    if not isinstance(conversation, str) or not conversation:
+        return None
+    if prior and prior[-1]["conversation_id"] != conversation:
+        return None
+    if not (prior[-1]["after_turn"] if prior else 0) < turns < record["max_turns"]:
+        return None
+    return {"after_turn": turns, "conversation_id": conversation}
+
+
 def _launch_one(
     config: dict[str, Any], registry: Registry, run: dict[str, Any],
     cancellation: _LaunchCancellation | None = None,
 ) -> int:
+    while True:
+        code = _launch_session(config, registry, run, cancellation)
+        if code is not None:
+            return code
+
+
+def _launch_session(
+    config: dict[str, Any], registry: Registry, run: dict[str, Any],
+    cancellation: _LaunchCancellation | None = None,
+) -> int | None:
     cancellation = cancellation or _LaunchCancellation()
     cancellation.raise_if_cancelled()
     run_id = run["run_id"]
@@ -1524,7 +1592,12 @@ def _launch_one(
         "/workspace",
         config["agent_image"],
     ]
-    command.extend(_agent_argv(config, prompt))
+    continuations = initial_record.get("agy_continuations", [])
+    if continuations:
+        command.extend(_agent_argv(config, BLIND_REFINEMENT_PROMPT))
+        command.extend(["--conversation", continuations[-1]["conversation_id"]])
+    else:
+        command.extend(_agent_argv(config, prompt))
     # Preparation can overlap another worker's failure. Serialize the final
     # cancellation check, process start, and registration with batch abort.
     with cancellation.lock:
@@ -1554,13 +1627,18 @@ def _launch_one(
     policy_violation: dict[str, Any] | None = None
     agy_result_event: dict[str, Any] | None = None
     agy_permission_denial: str | None = None
+    agy_delivered = False
     codex_goal_warning: dict[str, Any] | None = None
     codex_goal_warning_notice: str | None = None
     capacity_error: _ModelCapacityError | None = None
     assert process.stdout is not None
     event_path = registry.harness_events_path(run_id)
     with event_path.open() if event_path.exists() else open(os.devnull) as saved_events:
-        previous_lines = sum(1 for _ in saved_events)
+        previous_lines = 0
+        for previous_lines, saved in enumerate(saved_events, 1):
+            if continuations:
+                # AGY continues step indices across calls in the same conversation.
+                _usage_from_event(json.loads(saved)["payload"], step_usage)
     for line_number, line in enumerate(process.stdout, start=previous_lines + 1):
         line = line.rstrip("\n")
         try:
@@ -1620,6 +1698,9 @@ def _launch_one(
             if agent == "agy":
                 if event.get("event") == "result":
                     agy_result_event = event
+                step = event.get("step_update") or {}
+                if step.get("tool_name") == "call_mcp_tool":
+                    agy_delivered = step.get("state") == "DONE"
                 permission_notice = _agy_permission_denial_notice(event)
                 if permission_notice is not None:
                     agy_permission_denial = permission_notice
@@ -1717,6 +1798,14 @@ def _launch_one(
                 result_event=agy_result_event,
                 permission_denial_notice=agy_permission_denial,
             )
+            followup = _agy_refinement(
+                current, completion_validation, agy_result_event,
+                delivered=agy_delivered and _iterative_prompt(config),
+            )
+            if followup:
+                # Remain non-terminal while the same worker continues the session.
+                registry.update_run(run_id, status="prepared", agy_continuations=[*continuations, followup])
+                return None
             registry.update_run(
                 run_id,
                 status=(

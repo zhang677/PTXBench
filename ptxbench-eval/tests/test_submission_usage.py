@@ -168,3 +168,66 @@ def test_claude_record_reports_missing_transcript(tmp_path):
     registry.raw_events_path(RUN).write_text("")
     result = su.record(registry, RUN, tmp_path / "claude_home" / RUN, "claude-persistent")
     assert result["skipped"] == "no Claude transcript"
+
+
+def command_start(at, command=EVAL):
+    from datetime import datetime
+
+    item = {"type": "commandExecution", "startedAtMs": int(datetime.fromisoformat(at + "+00:00").timestamp() * 1000),
+            "command": f"/bin/bash -lc '{command}'"}
+    return json.dumps({"payload": {"event": "codex_app_server", "payload": {
+        "method": "item/started", "params": {"item": item}}}}) + "\n"
+
+
+def test_dynamic_commands_use_launching_response_and_refresh_summary(tmp_path):
+    registry = make_run(tmp_path)
+    for action in ("first", "second"):
+        append(registry, action)
+    registry.update_run(RUN, submission_usage={"recorded": 0, "unresolved": ["first", "second"]})
+    helper = {"type": "custom_tool_call", "name": "exec", "input": 'await eval(load("bench"))()'}
+    write_run(tmp_path, [
+        # The helper invocation contains no literal command. Polling while queued must not count.
+        {"timestamp": "2026-11-19T16:00:05Z", "type": "response_item", "payload": helper},
+        token_count("2026-11-19T16:00:07Z", 20),
+        exec_call("2026-11-19T16:00:10Z", "cat progress"),
+        token_count("2026-11-19T16:00:12Z", 30),
+        {"timestamp": "2026-11-19T16:01:10Z", "type": "response_item", "payload": helper},
+        token_count("2026-11-19T16:01:12Z", 40),
+    ], [("first", "2026-11-19T16:01:00Z"), ("second", "2026-11-19T16:01:11Z")])
+    registry.harness_events_path(RUN).write_text(
+        command_start("2026-11-19T16:00:05.400") +
+        command_start("2026-11-19T16:00:11", "ptxbench-eval --help") +
+        command_start("2026-11-19T16:01:10.500"))
+    assert su.main(["--run-dir", str(tmp_path)]) == 0
+    assert registry.get_run(RUN)["submission_usage"]["recorded"] == 2
+    messages = json.loads(registry.trajectory_path(RUN).read_text())["messages"]
+    tagged = [(m.get("extra") or {}).get("ptxbench", {}) for m in messages]
+    assert [m[su.CHECKPOINT_KEY]["thinking_tokens"] for m in tagged if m.get("action_id")] == [20, 20, 40, 40]
+
+
+def test_missing_submission_cannot_reuse_a_previous_checkpoint(tmp_path):
+    registry = make_run(tmp_path)
+    for action in ("first", "second"):
+        append(registry, action)
+    home, raw = write_run(tmp_path, [
+        exec_call("2026-11-19T16:00:00Z", EVAL),
+        token_count("2026-11-19T16:00:03Z", 100),
+    ], [("first", "2026-11-19T16:00:01Z"), ("second", "2026-11-19T16:01:00Z")])
+    checkpoints, unresolved = su.submission_usage(su.rollouts(home), raw)
+    assert list(checkpoints) == ["first"] and unresolved == ["second"]
+    registry.set_submission_usage(RUN, dict.fromkeys(["first", "second"], checkpoints["first"]))
+    assert su.record(registry, RUN, home)["unresolved"] == ["second"]
+    messages = json.loads(registry.trajectory_path(RUN).read_text())["messages"]
+    assert all(su.CHECKPOINT_KEY not in m["extra"]["ptxbench"] for m in messages[-2:])
+
+
+def test_two_commands_queued_before_either_evaluation_starts(tmp_path):
+    home, raw = write_run(tmp_path, [
+        exec_call("2026-11-19T16:00:00Z", EVAL),
+        token_count("2026-11-19T16:00:03Z", 100),
+        exec_call("2026-11-19T16:00:10Z", EVAL),
+        token_count("2026-11-19T16:00:13Z", 200),
+    ], [("a1", "2026-11-19T16:01:00Z"), ("a2", "2026-11-19T16:02:00Z")])
+    checkpoints, unresolved = su.submission_usage(su.rollouts(home), raw)
+    assert not unresolved
+    assert [c["thinking_tokens"] for c in checkpoints.values()] == [100, 200]
