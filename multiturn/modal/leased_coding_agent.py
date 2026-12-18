@@ -30,7 +30,7 @@ def execute(config, backend):
 
     original = copy.deepcopy(config)
     root = Path(config['experiment_root'])
-    persistent = config['agent'] == 'codex-persistent'
+    persistent = config['agent'] in launcher.PERSISTENT_AGENTS
     settings = CapacitySettings.from_config(config)
     if root.exists():
         if not persistent or not (root / 'source_config.json').is_file():
@@ -59,7 +59,7 @@ def execute(config, backend):
         if persistent:
             try:
                 run('docker', 'run', '--rm', '--network', 'none', '--entrypoint',
-                    'ptxbench-codex-persistent', config['agent_image'], '--help',
+                    f"ptxbench-{config['agent']}", config['agent_image'], '--help',
                     stdout=subprocess.DEVNULL)
             except subprocess.CalledProcessError as exc:
                 raise RuntimeError('agent image lacks the persistent runner; rebuild with build_images=true') from exc
@@ -157,9 +157,15 @@ def execute(config, backend):
                             continue
                         started_at = (record.get('process') or {}).get('started_at')
                         if started_at:
-                            snapshot = root / 'codex_home' / run_id / 'persistent' / 'snapshot.json'
-                            if (not snapshot.is_file() or json.loads(snapshot.read_text())['saved_at']
-                                    < datetime.fromisoformat(started_at).timestamp()):
+                            state = launcher._agent_home(registry, run_id, config['agent']) / 'persistent'
+                            if config['agent'] == 'claude-persistent':
+                                checkpoint, stamp = state / 'session.json', 'updated_at'
+                            else:
+                                checkpoint, stamp = state / 'snapshot.json', 'saved_at'
+                            data = json.loads(checkpoint.read_text()) if checkpoint.is_file() else {}
+                            saved_at = data.get(stamp)
+                            if not (isinstance(saved_at, (int, float)) and
+                                    saved_at >= datetime.fromisoformat(started_at).timestamp()):
                                 raise RuntimeError(f'{run_id}: interrupted session was not checkpointed; refusing replay')
                         trajectory = json.loads(registry.trajectory_path(run_id).read_text())
                         feedback = [m for m in trajectory['messages'] if m['role'] == 'user'

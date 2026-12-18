@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run a fresh Codex/AGY experiment with one Modal profiling GPU.
+"""Run a Claude Code, Codex, or AGY experiment with one Modal profiling GPU.
 
 Usage: conda run --no-capture-output -n acc python run_modal_coding_agent.py CONFIG.json
-Local PTXBench supplies the base Dockerfile; the sandbox clones its default
-branch, installs the runtime, and generates blobs before starting the service.
+Agent and gateway builds use the PTXBench Git URL as the Docker context.
 """
 from __future__ import annotations
 
@@ -99,8 +98,8 @@ def load_config(path, *, backend="modal"):
         launcher._required_config_string(config, key)
     root = Path(config['experiment_root']).expanduser()
     if (not root.is_absolute() or root == Path('/')
-            or (root.exists() and config['agent'] != 'codex-persistent')):
-        raise ValueError('experiment_root must be a new absolute directory; runs do not resume')
+            or (root.exists() and config['agent'] not in launcher.PERSISTENT_AGENTS)):
+        raise ValueError('experiment_root must be an absolute non-root path and new for nonpersistent agents')
     config['experiment_root'] = str(root.resolve())
     gateway = urlsplit(config['gateway_url'])
     if (gateway.scheme != 'http' or gateway.hostname not in ('127.0.0.1', 'localhost')
@@ -147,13 +146,14 @@ def load_config(path, *, backend="modal"):
             })
     # The effective config lives under experiment_root; preserve source-relative paths.
     for key in ('prompt_hub', 'prompt_files_root', 'tvm_ffi_example', 'cutedsl_source',
-                'cutedsl_example', 'triton_example', 'codex_auth_file'):
+                'cutedsl_example', 'triton_example', 'codex_auth_file', 'claude_auth_file'):
         if key in config:
             config[key] = str(launcher._resolve(config, config[key]).expanduser().resolve())
-    if config['agent'] in {'codex', 'codex-persistent'}:
-        launcher._codex_plan_auth(config)  # Check readability without logging credentials.
-    elif not os.environ.get('GEMINI_API_KEY'):
-        raise ValueError('GEMINI_API_KEY is not set')
+    if config['agent'] == 'agy':
+        if not os.environ.get('GEMINI_API_KEY'):
+            raise ValueError('GEMINI_API_KEY is not set')
+    else:
+        launcher._agent_auth(config, config['agent'])  # Validate without logging credentials.
     from ptxbench_eval.codex_persistent_runner import CapacitySettings
     CapacitySettings.from_config(config)
     launcher._agent_argv(config, 'validation')
@@ -183,8 +183,11 @@ def load_config(path, *, backend="modal"):
 
 
 def build_images(config):
+    from ptxbench_eval import launcher
+
     package = Path('ptxbench-eval')
-    dockerfiles = [('codex' if config['agent'] in {'codex', 'codex-persistent'} else 'antigravity', config['agent_image']),
+    agent_kind = launcher._agent_harness(config['agent'])
+    dockerfiles = [(agent_kind, config['agent_image']),
                    ('gateway', config['gateway_image'])]
     if config['build_images']:
         if subprocess.run(['docker', 'image', 'inspect', 'ptxbench-eval-base:latest'],
@@ -192,18 +195,24 @@ def build_images(config):
             run('docker', 'build', '-f', package / 'docker/Dockerfile.gateway-base',
                 '-t', 'ptxbench-eval-base:latest', PTXBENCH_GIT)
         for kind, image in dockerfiles:
-            extra = ['--build-arg', 'CODEX_VERSION=' + config['codex_version']] if (
-                kind == 'codex' and config.get('codex_version')) else []
+            extra = []
+            if kind in {'codex', 'claude'} and config.get(f'{kind}_version'):
+                extra = ['--build-arg', kind.upper() + '_VERSION=' + config[f'{kind}_version']]
             run('docker', 'build', *extra, '-f', package / f'docker/Dockerfile.{kind}',
                 '-t', image, PTXBENCH_GIT)
     else:
         for _, image in dockerfiles:
             run('docker', 'image', 'inspect', image, stdout=subprocess.DEVNULL)
-    if config['agent'] in {'codex', 'codex-persistent'} and config.get('codex_version'):
+    if agent_kind == 'codex' and config.get('codex_version'):
         version = output('docker', 'run', '--rm', '--network', 'none', '--entrypoint',
                          'codex', config['agent_image'], '--version')
         if version != 'codex-cli ' + config['codex_version']:
             raise ValueError(f'agent image Codex version mismatch: {version}')
+    if agent_kind == 'claude' and config.get('claude_version'):
+        version = output('docker', 'run', '--rm', '--network', 'none', '--entrypoint',
+                         'claude', config['agent_image'], '--version')
+        if version != config['claude_version'] + ' (Claude Code)':
+            raise ValueError(f'agent image Claude Code version mismatch: {version}')
 
 
 def docker_wrapper(directory, label, rootless):
@@ -303,7 +312,9 @@ class ModalBackend:
 
 
 def execute(config, modal):
-    if config["agent"] == "codex-persistent":
+    from ptxbench_eval.launcher import PERSISTENT_AGENTS
+
+    if config["agent"] in PERSISTENT_AGENTS:
         from leased_coding_agent import execute as execute_leased
         return execute_leased(config, ModalBackend(config, modal))
     from ptxbench_eval.feedback import feedback_style_from_config
