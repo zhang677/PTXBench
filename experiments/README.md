@@ -24,7 +24,7 @@ bash experiments/benchmark/gpt_astra_63_xhigh.sh
 
 Each script runs CUDA and Triton on H100, then CUDA and Triton on B200.
 After each config finishes, it releases the agent's profiler and rents one
-matching Modal GPU for any missing Nsight Compute (NCU) profiles. This adds
+matching Modal GPU for any missing runtime SASS profiles. This adds
 GPU cost. Use `--agent-only` to skip collection. To collect or resume evidence
 for all four completed experiments without calling the model, choose the
 matching command.
@@ -54,10 +54,20 @@ scales on B200. Each config has its own output directory under
 
 ### Runtime SASS and instruction qualification
 
-Use the same SASS launcher for multiturn and coding-agent runs. Follow the
-[Modal setup instructions](../multiturn/modal/README.md) and choose one of
-these examples from the repository root. Append `--dry-run`
-to check the GPU, dataset, passing turns and job count without renting a GPU.
+Follow the [Modal setup instructions](../multiturn/modal/README.md). From
+the repository root, pass the same config to both commands. The second
+command reads the launcher output in place and writes only under
+`<experiment_root>/runtime_sass/`. No export or model call is needed.
+
+```bash
+config=experiments/configs/claude_opus55_cuda_h100_modal.json
+python multiturn/modal/run_modal_coding_agent.py "$config"
+python multiturn/modal/run_modal_sass.py "$config"
+```
+
+For saved coding-agent or multiturn runs, use just the SASS command.
+Append `--dry-run` to check the GPU, dataset, passing turns and job count
+without renting a GPU.
 
 ```bash
 python multiturn/modal/run_modal_sass.py experiments/configs/claude_opus55_cuda_h100_modal.json
@@ -89,8 +99,19 @@ For standalone multiturn results missing metadata, specify `--gpu H100`,
 `--gpu H200` or `--gpu B200` and, if needed, `--language cuda` or
 `--language triton`.
 
-The launcher sums NCU's `thread_inst_executed_true` across kernels
-in the measured range. The paper's rule is `Inst = C or D` for correct turns.
+The launcher first tests NVIDIA Nsight Compute (NCU) on a small CUDA kernel
+with clock locking disabled. It normally sums NCU's
+`thread_inst_executed_true` across kernels in the measured range.
+
+If NCU reports `LibraryNotLoaded` during that startup test, the launcher
+downloads and verifies [NVIDIA NVBit 1.8.2](https://github.com/NVlabs/NVBit/releases/tag/v1.8.2)
+inside the sandbox. The NVBit tool instruments each selected SASS address
+and records two counts per launch. It measures the same NVTX range as NCU,
+excluding compilation and warmup. NVBit includes `EXIT` in the raw report
+to verify execution. Only NCU produces a full instruction listing.
+The launcher never switches profilers on an individual submission failure.
+
+Both collectors apply the paper's rule `Inst = C or D` for correct turns.
 
 | GPU | Tensor compute (C) | Data movement (D) |
 | --- | --- | --- |
@@ -105,13 +126,27 @@ counts contribute.
 Each experiment's `runtime_sass/` contains the following outputs.
 
 - `turn_runtime_sass.csv` links each zero-based turn to its speedup, C, D,
-  Inst and raw profile. Incorrect turns are skipped.
+  Inst, collector (`ncu` or `nvbit`) and raw profile. Incorrect turns are skipped.
 - `summary.json` gives counts and each run's best instruction-qualified
   speedup. A complete run with no qualifying kernel scores zero.
-- `profiles/<hash>/` holds the exact request, `profile.txt` and `result.json`
-  with per-opcode counts. `attempts/` records Modal logs and provenance.
+- `profiles/<hash>/` holds the exact request, raw `profile.txt`, `result.json`
+  with per-opcode counts and `profile.json` with the PTXBench-kernels
+  `instruction-qualification` block. `attempts/` records Modal logs and provenance.
 
-A failed or incomplete profile stops the sweep. Unverified correct turns
+In `profile.json`, each entry in `instruction-qualification.matched_lines`
+contains the address, SASS instruction with operands, warp executions and
+predicate-enabled thread executions. A warp that reaches the instruction
+with all predicates false contributes one to the first count and zero to the
+second. The list retains zero-hit sites, repeated launches and audit opcodes
+such as `STAS` and `UTCBAR`. Use `profile.txt` for launch boundaries. Absolute
+addresses may change on replay.
+
+Cached NCU source pages can regenerate these rows offline. Older NVBit
+opcode histograms require another GPU replay to recover per-address evidence.
+
+Check `attempts/*/ncu_check.log` for the driver version and NCU probe output,
+and `attempts/*/profiler.json` for the selected collector. A failed or
+incomplete profile stops the sweep. Unverified correct turns
 remain unknown and their run's best qualified speedup is null. Rerun the
 same command to reuse verified profiles. A fully cached config rents no GPU.
 

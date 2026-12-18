@@ -116,8 +116,13 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
     sandbox.tunnels.return_value = {10000: SimpleNamespace(url="https://example.test")}
     sandbox.object_id = "sb-test"
 
-    def remote_cat(_, filename, timeout):
+    def remote_cat(command, filename, *args, timeout):
         result = Mock(returncode=0)
+        if command == "bash":
+            assert "--clock-control none" in args[0] and sass.PROFILER_PATH in args[0]
+            result.stdout.read.return_value = report()
+            result.stderr.read.return_value = ""
+            return result
         info = (dict(gpu=gpu, ptxbench_revision="a" * 40) if "runtime" in filename else
                 dict(source=dict(original, requested_revision="b" * 40)))
         result.stdout.read.return_value = json.dumps(info)
@@ -129,6 +134,7 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
 
     def submit(self, endpoint, request, **kwargs):
         assert endpoint == "profile" and request["page"] == "source"
+        assert request["ncu_path"] == sass.PROFILER_PATH
         assert request["metrics"] == ["inst_executed", "thread_inst_executed_true"]
         assert request["solution"]["spec"]["language"] == language
         assert request["solution"]["sources"][0]["content"].endswith("\n")
@@ -143,7 +149,13 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
     sandbox.terminate.assert_called_once_with(wait=True)
     assert sass.load(out / "summary.json")["unknown"] == 2
     sass.run(path)
+    # Existing raw NCU reports can be exported again without acquiring a GPU.
+    profile = next(out.glob("profiles/*/profile.json"))
+    profile.unlink()
     sass.run(path)
+    assert sass.load(profile)["instruction-qualification"]["matched_lines"] == [
+        "0x20 @!P0 UBLKCP.S.G R1, R2 100 32"
+    ]
     assert sandbox.terminate.call_count == modal.Sandbox.create.call_count == 2
     args, kwargs = modal.Sandbox.create.call_args
     assert kwargs["gpu"] == ("H100!" if gpu == "H100" else "B200")
@@ -157,6 +169,125 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
     next(out.glob("profiles/*/profile.txt")).write_text("changed")
     with pytest.raises(ValueError, match="cached evidence mismatch"):
         sass.run(path)
+
+
+def test_legacy_ncu_cache_reexports_without_gpu(sass, tmp_path, monkeypatch):
+    path = experiment(sass, tmp_path, "cuda", "H100")
+    _, config, runs = sass.inputs(path, None, None, None)
+    context, _, jobs = sass.prepare(config, runs)
+    request = dict(next(iter(jobs.values())))
+    request.pop("ncu_path")
+    key = sass.json_digest([context, request])
+    folder = tmp_path / "runtime_sass" / "profiles" / key
+    raw = report(("UBLKCP.S.G", 32)).encode()
+    sass.atomic_write_json(folder / "request.json", request)
+    sass.atomic_write_json(folder / "result.json", {
+        "job_key": key, "profile_sha256": hashlib.sha256(raw).hexdigest(),
+    })
+    (folder / "profile.txt").write_bytes(raw)
+    monkeypatch.setattr(sass, "collect", Mock(side_effect=AssertionError("unexpected rental")))
+    sass.run(path)
+    profile = sass.load(folder / "profile.json")
+    assert profile["collector"] == "ncu"
+    assert profile["instruction-qualification"]["matched_lines"] == [
+        "0x20 @!P0 UBLKCP.S.G R1, R2 100 32"
+    ]
+
+
+def test_failed_ncu_startup(sass, tmp_path):
+    sass.atomic_write_json(tmp_path / "modal.json", {"gpu": "H100"})
+    sandbox = Mock()
+    result = sandbox.exec.return_value
+    result.stdout.read.return_value = "==ERROR== Failed to initialize the profiler: UnknownError"
+    result.stderr.read.return_value = ""
+    result.returncode = 9
+    with pytest.raises(RuntimeError, match="UnknownError"):
+        sass.check_ncu(sandbox, tmp_path)
+    sandbox.exec.assert_called_once()
+    assert "UnknownError" in (tmp_path / "ncu_check.log").read_text()
+
+
+NVBIT = """BEGIN NVBIT RANGE
+NVBIT KERNEL 0 test()
+0x10 @!P0 EXIT ; 1 0
+0x20 UBLKCP.S.G [UR4], [UR6], UR8 ; 0 0
+0x30 EXIT ; 1 32
+NVBIT END 0 3
+NVBIT KERNEL 1 test()
+0x10 @!P0 EXIT ; 1 0
+0x20 UBLKCP.S.G [UR4], [UR6], UR8 ; 1 1
+0x30 EXIT ; 1 32
+NVBIT END 1 3
+END NVBIT RANGE
+"""
+
+
+def test_library_load_failure_uses_labelled_nvbit_evidence(sass, tmp_path):
+    attempt = tmp_path / "attempts" / "attempt"
+    sass.atomic_write_json(attempt / "modal.json", {"gpu": "H100"})
+    sandbox = Mock()
+    check, build = Mock(returncode=9), Mock(returncode=0)
+    check.stdout.read.return_value = "==ERROR== Failed to initialize the profiler: LibraryNotLoaded"
+    check.stderr.read.return_value = build.stdout.read.return_value = build.stderr.read.return_value = ""
+    sandbox.exec.side_effect = [check, build]
+    sass.check_ncu(sandbox, attempt)
+    setup = sandbox.exec.call_args.args[2]
+    subprocess.run(["bash", "-n"], input=setup, text=True, check=True)
+    assert sass.nvbit_sass.SHA256 in setup and "sha256sum --check" in setup
+    assert "90a" in setup and "UBLKCP" in setup and "PTXBENCH_MEASURE" in setup
+    metadata = sass.load(attempt / "profiler.json")
+    collector = metadata["collector"]
+    assert collector == "nvbit"
+    request = dict(solution=dict(definition="gemm"), workload_uuids=["w"])
+    client = Mock()
+    client.submit_and_poll.return_value = dict(
+        status="completed", kind="profile", definition="gemm", task_id="t",
+        logs=[dict(workload=dict(uuid="w"), log=NVBIT)])
+    folder = tmp_path / "profiles" / "job"
+    decision = sass.profile_one(client, folder, request, "H100", "attempt", collector)
+    assert decision["collector"] == "nvbit" and decision["Inst"] and decision["D_tma_bulk"]
+    assert decision["predicate_true_threads"] == {"EXIT": 64, "UBLKCP": 1}
+    assert decision == sass.cached_result(folder, "H100")
+    block = sass.load(folder / "profile.json")["instruction-qualification"]
+    assert block == dict(compute=False, data=True, profiled=True, status="completed",
+                         matched_lines=["0x20 UBLKCP.S.G [UR4], [UR6], UR8 0 0",
+                                        "0x20 UBLKCP.S.G [UR4], [UR6], UR8 1 1"])
+    metadata.pop("format")  # previous opcode histograms do not contain instruction sites
+    sass.atomic_write_json(attempt / "profiler.json", metadata)
+    assert sass.cached_result(folder, "H100") is None
+    with pytest.raises(ValueError):
+        sass.judge(NVBIT, "H100", "ncu")
+
+
+@pytest.mark.parametrize("malformed", [
+    "ERROR: exit 1\n" + NVBIT,
+    NVBIT.replace("0x20", "0x10"),
+    NVBIT.replace("1 32", "1 33"),
+    NVBIT.replace("1 32", "1 0"),
+    NVBIT.replace("NVBIT END 0 3", "NVBIT END 0 2"),
+    NVBIT.replace("KERNEL 1", "KERNEL 2"),
+    NVBIT.replace("END NVBIT RANGE", ""),
+])
+def test_invalid_nvbit_evidence(sass, malformed):
+    with pytest.raises(ValueError):
+        sass.judge(malformed, "H100", "nvbit")
+
+
+def test_site_evidence_matches_ncu_and_preserves_audit_rows(sass):
+    rows = [
+        "0x10 UTCATOMSWS.2CTA.FIND_AND_SET.ALIGN UP0, UR4, UR4 0 0",
+        "0x20 @P0 STAS [R2.64], R6 4096 4096",
+        "0x30 @!P1 UTCHMMA.2CTA gdesc[UR10], gdesc[UR8], tmem[UR4], UPT 1 0",
+        "0x40 LDTM.x16 R4, tmem[UR5+0x10] 262144 8388608",
+        "0x50 UTCBAR.2CTA.MULTICAST [UR6], URZ, UR5 147456 147456",
+    ]
+    ncu = report() + "\n".join(rows).replace("262144", "262,144") + "\n"
+    nvbit = ("BEGIN NVBIT RANGE\nNVBIT KERNEL 0 test\n" + "\n".join(rows)
+             + "\n0x60 EXIT ; 1 32\nNVBIT END 0 6\nEND NVBIT RANGE\n")
+    for raw, collector in [(ncu, "ncu"), (nvbit, "nvbit")]:
+        decision = sass.judge(raw, "B200", collector)
+        assert decision["matched_lines"] == rows
+        assert not decision["C"] and not decision["D"]
 
 
 @pytest.mark.parametrize("script_name,prefix", [
@@ -296,7 +427,7 @@ def test_direct_cli_without_pythonpath_or_credentials(sass, tmp_path):
         [sys.executable, cli, tmp_path, "--dry-run"], cwd=tmp_path,
         env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]}, text=True,
     )
-    assert "H100, bundled" in result and "1 unique NCU jobs" in result
+    assert "H100, bundled" in result and "1 unique SASS jobs" in result
     assert not (tmp_path / "runtime_sass").exists()
 
 

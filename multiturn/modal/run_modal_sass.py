@@ -17,9 +17,71 @@ if __name__ == "__main__":
 from ptxbench_eval.fibserve import FibServeClient
 from ptxbench_eval.util import atomic_write_json, file_lock, json_digest
 
-from sass_inputs import inputs, load
+import nvbit_sass
 from run_modal_coding_agent import ModalBackend
-from runtime_sass import classify
+from runtime_sass import classify, qualify
+from sass_inputs import inputs, load
+
+
+PROFILER_PATH = "/workspace/ptxbench-sass"
+METRICS = ["inst_executed", "thread_inst_executed_true"]
+
+
+def check_ncu(sandbox, folder):
+    """Verify source counters during service startup, before compiling submissions."""
+    # Modal workers can disallow clock locking. Instruction counts don't need it.
+    script = rf"""exec 2>&1
+set -eu
+nvidia-smi --query-gpu=name,driver_version --format=csv
+ncu --version
+printf '#!/bin/sh\nexec "%s" --clock-control none "$@"\n' "$(command -v ncu)" > {PROFILER_PATH}
+chmod +x {PROFILER_PATH}
+cd "$(mktemp -d)"
+cat > smoke.cu <<'CU'
+__global__ void smoke(int *out) {{ out[threadIdx.x] = threadIdx.x; }}
+int main() {{
+    int *out;
+    if (cudaMalloc(&out, 32 * sizeof(int)) != cudaSuccess) return 1;
+    smoke<<<1, 32>>>(out);
+    return cudaDeviceSynchronize();
+}}
+CU
+nvcc -arch=native smoke.cu -o smoke
+{PROFILER_PATH} --replay-mode application --page source --metrics {",".join(METRICS)} ./smoke
+"""
+    process = sandbox.exec("bash", "-c", script, timeout=120)
+    report = process.stdout.read() + process.stderr.read()
+    process.wait()
+    path = folder / "ncu_check.log"
+    path.write_text(report)
+    gpu = load(folder / "modal.json")["gpu"]
+    if process.returncode and "Failed to initialize the profiler: LibraryNotLoaded" in report:
+        print(f"NCU LibraryNotLoaded on {gpu}. Using NVIDIA NVBit {nvbit_sass.VERSION} for this attempt.",
+              flush=True)
+        nvbit_sass.install(sandbox, folder, PROFILER_PATH, gpu)
+        atomic_write_json(folder / "profiler.json", {
+            "collector": "nvbit", "version": nvbit_sass.VERSION,
+            "sha256": nvbit_sass.SHA256, "format": nvbit_sass.FORMAT,
+            "opcode_pattern": nvbit_sass.MATCHED_OPCODE,
+        })
+        return
+    try:
+        if process.returncode:
+            raise ValueError(f"exit status {process.returncode}")
+        classify(report, gpu)
+    except ValueError as exc:
+        raise RuntimeError(f"NCU source counter check failed ({exc}), see {path}\n{report[-1000:]}") from exc
+    atomic_write_json(folder / "profiler.json", dict(collector="ncu"))
+
+
+def judge(report, gpu, collector):
+    if collector == "ncu":
+        return dict(collector=collector, **classify(report, gpu))
+    if collector == "nvbit":
+        counts, kernels, lines = nvbit_sass.nvbit_counts(report)
+        return dict(collector=collector, kernels=kernels, matched_lines=lines,
+                    predicate_true_threads=dict(counts), **qualify(counts, gpu))
+    raise ValueError(f"unknown SASS collector: {collector}")
 
 
 def prepare(config, runs):
@@ -40,12 +102,28 @@ def prepare(config, runs):
             row["source_sha256"] = hashlib.sha256(turn.source.encode()).hexdigest()
             request = dict(solution=run.solution(turn.source, gpu), workload_uuids=[run.workload],
                            set=None, sections=None, page="source",
-                           metrics=["inst_executed", "thread_inst_executed_true"],
+                           metrics=METRICS,
                            timeout=600, max_lines=None)
+            # The sandbox executable is a transport detail. Preserve the cache
+            # key used by existing NCU source pages.
             key = json_digest([context, request])
             row["job_key"] = key
-            jobs[key] = request
+            jobs[key] = dict(request, ncu_path=PROFILER_PATH)
     return context, rows, jobs
+
+
+def save_profile(folder, gpu, result):
+    """Export the PTXBench-kernels qualification block for one passing solution."""
+    profile = {
+        "hardware": gpu, "collector": result["collector"],
+        "instruction-qualification": {
+            "profiled": True, "status": "completed", "compute": result["C"], "data": result["D"],
+            "matched_lines": result["matched_lines"],
+        },
+    }
+    path = folder / "profile.json"
+    if not path.exists() or load(path) != profile:
+        atomic_write_json(path, profile)
 
 
 def cached_result(folder, gpu):
@@ -58,14 +136,21 @@ def cached_result(folder, gpu):
     if (result["job_key"] != folder.name or
             hashlib.sha256(raw).hexdigest() != result["profile_sha256"]):
         raise ValueError(f"cached evidence mismatch in {folder}")
-    # Rejudge from the raw counters, even if the qualification rule changes.
-    updated = {**result, **classify(raw.decode(), gpu)}
+    collector = result.get("collector", "ncu")
+    if collector == "nvbit":
+        # Old histograms lost addresses and cannot reconstruct zero-hit rows.
+        metadata = load(folder.parents[1] / "attempts" / result["attempt"] / "profiler.json")
+        if (metadata.get("format") != nvbit_sass.FORMAT
+                or metadata.get("opcode_pattern") != nvbit_sass.MATCHED_OPCODE):
+            return None
+    updated = {**result, **judge(raw.decode(), gpu, collector)}
     if updated != result:
         atomic_write_json(saved, updated)
+    save_profile(folder, gpu, updated)
     return updated
 
 
-def profile_one(client, folder, request, gpu, attempt):
+def profile_one(client, folder, request, gpu, attempt, collector):
     atomic_write_json(folder / "request.json", request)
     task = client.submit_and_poll("profile", request, timeout=1200, emit=lambda *a, **kw: None)
     logs = task.get("logs") or []
@@ -73,17 +158,18 @@ def profile_one(client, folder, request, gpu, attempt):
             task["definition"] != request["solution"]["definition"] or
             logs[0]["workload"]["uuid"] != request["workload_uuids"][0]):
         atomic_write_json(folder / "failed_task.json", task)
-        raise RuntimeError(f"failed or mismatched NCU task in {folder}: {task.get('error')}")
+        raise RuntimeError(f"failed or mismatched {collector} task in {folder}: {task.get('error')}")
     report = logs[0]["log"] or ""
     raw = report.encode()
     (folder / "profile.txt").write_bytes(raw)
     try:
-        decision = classify(report, gpu)
+        decision = judge(report, gpu, collector)
     except ValueError as exc:
         raise ValueError(f"{exc}, see {folder / 'profile.txt'}") from exc
     result = dict(job_key=folder.name, task_id=task["task_id"], attempt=attempt,
                   profile_sha256=hashlib.sha256(raw).hexdigest(), **decision)
     atomic_write_json(folder / "result.json", result)
+    save_profile(folder, gpu, result)
     return result
 
 
@@ -97,7 +183,8 @@ def collect(config, missing, results):
     gpu = config["modal"]["gpu"]
     backend = ModalBackend(config, modal)
     try:
-        effective = backend.acquire(attempt)
+        effective = backend.acquire(attempt, preflight=check_ncu)
+        collector = load(attempt / "profiler.json")["collector"]
         if "original_source" in config:
             source = load(attempt / "dataset.json")["source"]
             if source != dict(config["original_source"], requested_revision=config["dataset"]["revision"]):
@@ -105,8 +192,8 @@ def collect(config, missing, results):
         client = FibServeClient(effective["profile_base_url"], poll_interval=1)
         for index, (key, request) in enumerate(missing.items(), 1):
             backend.check()
-            print(f"NCU {gpu} {index}/{len(missing)} {request['solution']['definition']} {key[:12]}", flush=True)
-            results[key] = profile_one(client, out / "profiles" / key, request, gpu, attempt.name)
+            print(f"{collector} {gpu} {index}/{len(missing)} {request['solution']['definition']} {key[:12]}", flush=True)
+            results[key] = profile_one(client, out / "profiles" / key, request, gpu, attempt.name, collector)
     finally:
         backend.release()
 
@@ -133,7 +220,8 @@ def summarize(out, context, runs, rows, results):
                 best[name] = None
             else:
                 status = "skipped"
-            item = dict(row, profile_status=status, profile_path=f"profiles/{key}/profile.txt" if result else "",
+            item = dict(row, profile_status=status, collector=result.get("collector", "") if result else "",
+                        profile_path=f"profiles/{key}/profile.txt" if result else "",
                         **{k: int(result[k]) if result else "" for k in flags})
             if writer is None:
                 writer = csv.DictWriter(stream, fieldnames=list(item))
@@ -141,6 +229,7 @@ def summarize(out, context, runs, rows, results):
             writer.writerow(item)
     summary = dict(context, turns=len(rows), correct=sum(r["correct"] for r in rows),
                    unique_profiles=len(results), qualified=qualified, unknown=unknown,
+                   collectors=sorted({r["collector"] for r in results.values() if "collector" in r}),
                    best_qualified_speedup=best)
     atomic_write_json(out / "summary.json", summary)
     print(f"{qualified} qualified, {unknown} unknown. Results in {out}", flush=True)
@@ -152,7 +241,7 @@ def run(path, *, dry_run=False, gpu=None, language=None, dataset_repo=None):
     out = Path(config["experiment_root"])
     dataset = f"{context['repo_id']}@{context['dataset_revision']}" if context["repo_id"] else "bundled"
     print(f"{root} ({context['gpu']}, {dataset}): {len(rows)} turns, {sum(r['correct'] for r in rows)} passing, "
-          f"{len(jobs)} unique NCU jobs", flush=True)
+          f"{len(jobs)} unique SASS jobs", flush=True)
     if dry_run:
         return
     with file_lock(out / ".lock", blocking=False):

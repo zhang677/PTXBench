@@ -248,7 +248,7 @@ class ModalBackend:
         self.sandbox = None
         self.readers = []
 
-    def acquire(self, folder):
+    def acquire(self, folder, *, preflight=None):
         self.folder = folder
         import copy
         config = copy.deepcopy(self.config)
@@ -274,6 +274,8 @@ class ModalBackend:
             reader = threading.Thread(target=stream_logs, args=(stream, folder / name), daemon=True)
             reader.start()
             self.readers.append(reader)
+        if preflight is not None:
+            preflight(self.sandbox, folder)
         config['profile_base_url'] = self.sandbox.tunnels()[10000].url.rstrip('/')
         def ready(health):
             workers = health.get('workers') or health.get('backends') or []
