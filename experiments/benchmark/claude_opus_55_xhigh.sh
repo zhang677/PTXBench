@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# )); then
-    echo "Usage: $0" >&2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --sass-only && $1 != --agent-only ]]; then
+    echo "Usage: $0 [--sass-only | --agent-only]" >&2
     exit 2
 fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export PYTHONPATH="$PWD/ptxbench-eval/src${PYTHONPATH:+:$PYTHONPATH}"
 
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_cuda_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_triton_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_cuda_b200_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_triton_b200_modal.json
+for gpu in h100 b200; do
+    for language in cuda triton; do
+        config="experiments/configs/claude_opus55_${language}_${gpu}_modal.json"
+        if [[ ${1:-} != --sass-only ]]; then
+            python multiturn/modal/run_modal_coding_agent.py "$config"
+        fi
+        if [[ ${1:-} != --agent-only ]]; then
+            python multiturn/modal/run_modal_sass.py "$config"
+        fi
+    done
+done

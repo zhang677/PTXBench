@@ -7,12 +7,26 @@ same commit on startup. The commit is recorded in `modal-runtime.json` and the
 launcher metadata. The host does not need a second PTXBench checkout or a
 local profiling GPU.
 
-Install the host requirements in the existing `acc` environment, including
-Modal and the PTXBench evaluator package from Git. Docker must be available:
+Use a Linux host with Git and Python 3.11. From the repository root, install
+the launcher dependencies in your preferred Python environment. For example,
+to start with a fresh virtual environment, run
 
 ```bash
-python -m pip install modal "git+https://github.com/zhang677/PTXBench.git#subdirectory=ptxbench-eval"
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install modal ./ptxbench-eval
+python -m modal setup
 ```
+
+Skip the first two commands if you already have an active environment.
+Skip `modal setup` if you have already authenticated with Modal. Each user
+needs access to a Modal account to rent GPUs. An offline SASS dry run
+requires no credentials.
+
+For SASS collection from saved runs, this completes setup. Launching new
+agent runs also requires Docker and the relevant model credentials.
+For new multiturn runs, install the model loop dependencies with
+`python -m pip install -r multiturn/requirements.txt`.
 
 The coding-agent launcher uses
 the installed `ptxbench_eval` package on the host. When `build_images` is true,
@@ -22,7 +36,11 @@ multiturn launcher uses `multiturn/run_parallel_v2.py` and its prompt files from
 this repository; its GPU profiling service runs in the Modal sandbox.
 
 For full H100 and B200 benchmarks, see the
-[Claude Code and Codex scripts and configs](../../experiments/README.md#modal-benchmarks).
+[Claude Code and Codex benchmark scripts and configs](../../experiments/README.md#modal-benchmarks).
+To collect [runtime SASS and instruction qualification](../../experiments/README.md#runtime-sass-and-instruction-qualification)
+from saved multiturn or coding-agent runs, use
+`python multiturn/modal/run_modal_sass.py CONFIG_OR_OUTPUT_DIRECTORY`.
+Append `--dry-run` to inspect the replay plan offline.
 For Codex, use a ChatGPT plan login and set `codex_auth_file` to the resulting
 auth file, typically `~/.codex/auth.json`.
 
@@ -47,8 +65,7 @@ python multiturn/modal/modal_profile_runtime.py CONFIG.json --validate-only
 python multiturn/modal/modal_profile_runtime.py CONFIG.json
 ```
 
-Use your own path to the `acc` interpreter if it differs. Coding-agent configs
-use the `ptxbench_eval.launcher` JSON format plus a `modal` object. Multiturn
+Coding-agent configs use the `ptxbench_eval.launcher` JSON format plus a `modal` object. Multiturn
 configs use the `modal_profile_runtime.py` JSON format without a
 `modal.ptxbench_root` field. `run_modal_profile.py` is the lower level supervisor
 used by that runtime. Config paths resolve
