@@ -18,6 +18,7 @@ import requests
 from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
+from .codex_persistent_runner import PERSISTENT_AGENTS
 from .feedback import feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
@@ -361,11 +362,17 @@ def _cutedsl_mount_args(config: dict[str, Any]) -> list[str]:
     return ["-v", f"{path}:/workspace/cutedsl:ro"]
 
 
+_CODEX_AGENTS = frozenset({"codex", "codex-persistent"})
+# Agents with a shell that submit through the native `ptxbench-eval` command
+# (or Codex's optional MCP tool); AGY submits through MCP only.
+_CLI_AGENTS = _CODEX_AGENTS | {"claude-persistent"}
+
+
 def _agent_kind(config: dict[str, Any]) -> str:
     value = str(config.get("agent", "agy")).strip().lower()
     if value == "antigravity":
         value = "agy"
-    if value not in {"agy", "codex", "codex-persistent"}:
+    if value not in {"agy", "codex", "codex-persistent", "claude-persistent"}:
         raise ValueError(f"unsupported coding agent: {value}")
     return value
 
@@ -385,7 +392,9 @@ def _codex_use_mcp(config: dict[str, Any]) -> bool:
 
 
 def _agent_harness(agent: str) -> str:
-    return "antigravity" if agent == "agy" else "codex"
+    if agent == "agy":
+        return "antigravity"
+    return "claude" if agent == "claude-persistent" else "codex"
 
 
 _AGY_NO_WEB_AGENT = "ptxbench-no-web"
@@ -421,7 +430,7 @@ for complete feedback. Never try to invoke `ptxbench-eval` through a shell.
 
 
 def _agent_home(registry: Registry, run_id: str, agent: str) -> Path:
-    directory = "antigravity_home" if agent == "agy" else "codex_home"
+    directory = {"agy": "antigravity_home", "claude-persistent": "claude_home"}.get(agent, "codex_home")
     return registry.root / directory / run_id
 
 
@@ -448,9 +457,53 @@ def _codex_plan_auth(config: dict[str, Any]) -> str:
     return json.dumps(auth, separators=(",", ":"))
 
 
+def _claude_plan_auth(config: dict[str, Any]) -> str:
+    """Subscription OAuth token from `claude setup-token`; API keys are rejected."""
+    value = config.get("claude_auth_file")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("claude_auth_file is required for Claude subscription authentication")
+    path = _resolve(config, value)
+    try:
+        token = path.read_text().strip()
+    except OSError as exc:
+        raise ValueError(f"could not read Claude subscription token from {path}") from exc
+    if not token or any(c.isspace() for c in token):
+        raise ValueError(f"Claude token file must hold one `claude setup-token` token: {path}")
+    if token.startswith("sk-ant-api"):
+        raise ValueError(f"Claude API keys are not allowed; use a subscription token: {path}")
+    if token.startswith("{"):
+        # ~/.claude/.credentials.json holds a short-lived access token plus a
+        # rotating refresh token; refreshing it in containers would race the
+        # host login. Use a long-lived token from `claude setup-token`.
+        raise ValueError(f"{path} is a JSON credentials file; claude_auth_file must hold "
+                         "the token printed by `claude setup-token`")
+    return token
+
+
+def _agent_auth(config: dict[str, Any], agent: str) -> str | None:
+    """Credential passed on the agent container's stdin (never argv/env files)."""
+    if agent in _CODEX_AGENTS:
+        return _codex_plan_auth(config)
+    if agent == "claude-persistent":
+        return _claude_plan_auth(config)
+    return None
+
+
 def _agent_argv(config: dict[str, Any], prompt: str) -> list[str]:
     agent = _agent_kind(config)
     disable_web = _disable_web(config)
+    if agent == "claude-persistent":
+        if _codex_use_mcp(config) or config.get("serviceTier"):
+            raise ValueError("codex_use_mcp and serviceTier are Codex-only")
+        command = ["ptxbench-claude-persistent", "--prompt", prompt, "--model", config["model"]]
+        if config.get("effort"):
+            command.extend(["--effort", config["effort"]])
+        if disable_web:
+            command.append("--disable-web")
+        if _add_goal_command(config, agent):
+            command.append("--goal")
+        command.extend(["--print-timeout", config.get("print_timeout", "24h")])
+        return command
     if agent == "agy":
         command = ["agy", "-p", prompt, "--model", config["model"]]
         effort = config.get("effort")
@@ -647,10 +700,10 @@ def prepare(config: dict[str, Any]) -> Registry:
     CapacitySettings.from_config(config)
     add_goal_command = _add_goal_command(config, agent)
     codex_use_mcp = _codex_use_mcp(config)
-    if codex_use_mcp and agent not in {"codex", "codex-persistent"}:
+    if codex_use_mcp and agent not in _CODEX_AGENTS:
         raise ValueError("codex_use_mcp is only supported for the Codex agent")
     disable_web = _disable_web(config)
-    if agent in {"codex", "codex-persistent"}:
+    if agent in _CODEX_AGENTS:
         _codex_service_tier(config)
     harness = _agent_harness(agent)
     root = Path(config["experiment_root"]).expanduser().resolve()
@@ -683,7 +736,7 @@ def prepare(config: dict[str, Any]) -> Registry:
             agent,
             _agent_prompt(
                 target_speedup=manifest.data.get("target_speedup"),
-                evaluation_via_mcp=(codex_use_mcp if agent in {"codex", "codex-persistent"} else disable_web),
+                evaluation_via_mcp=(codex_use_mcp if agent in _CLI_AGENTS else disable_web),
                 task_view=task_view,
                 language=config["language"],
                 cutedsl_version=cutedsl_source["version"] if cutedsl_source else None,
@@ -719,7 +772,7 @@ def prepare(config: dict[str, Any]) -> Registry:
                 raise ValueError(f"existing run {run_id} has a different task_view; use a new experiment_root")
             if existing.get("feedback_style", "default") != feedback_style:
                 raise ValueError(f"existing run {run_id} has a different feedback_style")
-            if agent == "codex-persistent":
+            if agent in PERSISTENT_AGENTS:
                 # A reacquired lease changes only the service endpoint. Preserve
                 # the original manifest/digest while validating every payload.
                 saved_source = existing["manifest"].get("profile_source")
@@ -936,7 +989,7 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
 
     recorded = read_json(experiment_record)
     expected = {key: value for key, value in config.items() if key != "_config_dir"}
-    if config.get("agent") == "codex-persistent":
+    if config.get("agent") in PERSISTENT_AGENTS:
         from .codex_persistent_runner import config_identity
         recorded, expected = config_identity(recorded), config_identity(expected)
     if recorded != expected:
@@ -980,7 +1033,7 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
             raise ValueError(
                 f"prepared experiment agent prompt changed for {run_id}: {root}"
             )
-        if agent in {"codex", "codex-persistent"}:
+        if agent in _CLI_AGENTS:
             expected_instruction = (
                 "`ptxbench-eval` MCP server's `evaluate_kernel` tool"
                 if codex_use_mcp
@@ -990,14 +1043,15 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
                 mode = "MCP" if codex_use_mcp else "native command-line"
                 raise ValueError(
                     f"prepared experiment prompt for {run_id} does not use the "
-                    f"configured Codex {mode} evaluator; use a new experiment_root"
+                    f"configured {_agent_harness(agent)} {mode} evaluator; use a new experiment_root"
                 )
     return registry
 
 
 def _reported_usage(event: dict[str, Any], usage: dict[str, Any]) -> dict[str, int]:
     result = normalized_usage(usage)
-    if event.get("source") != "codex_app_server":
+    # Codex and the Claude runner already report cached input inside input.
+    if event.get("source") not in {"codex_app_server", "claude_code"}:
         # AGY reports uncached input and cache reads as disjoint counts. Expose
         # the conventional provider semantics instead: cached input is a
         # subset of input, and total is all processed input plus output.
@@ -1212,18 +1266,23 @@ def _container_name(run_id: str) -> str:
 def _agent_container_security_args(
     agent: str, *, disable_web: bool = False
 ) -> list[str]:
-    if agent not in {"codex", "codex-persistent"}:
+    if agent not in _CLI_AGENTS:
         return []
-    return [
+    args = [
         "--security-opt",
         "seccomp=unconfined",
         "--security-opt",
         "apparmor=unconfined",
     ]
+    if agent == "claude-persistent":
+        # Claude Code's bubblewrap sandbox mounts a fresh /proc, which Docker's
+        # masked system paths would otherwise forbid.
+        args += ["--security-opt", "systempaths=unconfined"]
+    return args
 
 
 def _agent_container_tmpfs_args(agent: str) -> list[str]:
-    if agent not in {"codex", "codex-persistent"}:
+    if agent not in _CODEX_AGENTS:
         return []
     return [
         "--tmpfs",
@@ -1255,6 +1314,15 @@ def _forbidden_web_tool(event: dict[str, Any]) -> str | None:
             item = params.get("item") if isinstance(params, dict) else None
             if isinstance(item, dict) and item.get("type") == "webSearch":
                 return "webSearch"
+    if event.get("event") == "claude_stream":
+        payload = event.get("payload")
+        message = payload.get("message") if isinstance(payload, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if payload.get("type") == "assistant" and isinstance(content, list):
+            for block in content:
+                if (isinstance(block, dict) and block.get("type") == "tool_use"
+                        and block.get("name") in {"WebFetch", "WebSearch"}):
+                    return block["name"]
     return None
 
 
@@ -1349,7 +1417,7 @@ def _launch_one(
             cancellation.raise_if_cancelled()
         cancellation.raise_if_cancelled()
     initial_record = registry.get_run(run_id)
-    if config.get("agent") == "codex-persistent":
+    if config.get("agent") in PERSISTENT_AGENTS:
         usage = registry.usage_snapshot(run_id)["usage"]
         exhausted = usage["total_tokens"] >= int(initial_record["token_budget"])
         max_turns = initial_record.get("max_turns")
@@ -1374,7 +1442,7 @@ def _launch_one(
         return 1
     agent = _agent_kind(config)
     disable_web = _disable_web(config)
-    codex_auth = _codex_plan_auth(config) if agent in {"codex", "codex-persistent"} else None
+    agent_auth = _agent_auth(config, agent)
     workspace = registry.root / "workspaces" / run_id
     task_view = validate_task_view(initial_record.get("task_view", "full"))
     workload = (
@@ -1386,11 +1454,12 @@ def _launch_one(
     )
     agent_home = _agent_home(registry, run_id, agent)
     persistent_mount = []
-    if agent == "codex-persistent":
+    if agent in PERSISTENT_AGENTS:
         state_home = agent_home / "persistent"
         state_home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        persistent_mount = ["-v", f"{state_home}:/var/ptxbench-codex-state",
-                            "-e", "PTXBENCH_CODEX_STATE_DIR=/var/ptxbench-codex-state"]
+        kind = "claude" if agent == "claude-persistent" else "codex"
+        persistent_mount = ["-v", f"{state_home}:/var/ptxbench-{kind}-state",
+                            "-e", f"PTXBENCH_{kind.upper()}_STATE_DIR=/var/ptxbench-{kind}-state"]
     secret_env = registry.root / "secrets" / f"{run_id}.env"
     prompt = registry.prompt_path(run_id).read_text()
     container_name = _container_name(run_id)
@@ -1429,11 +1498,11 @@ def _launch_one(
     # cancellation check, process start, and registration with batch abort.
     with cancellation.lock:
         cancellation.raise_if_cancelled()
-        if agent == "codex-persistent" and (initial_record.get("failure") or {}).get("kind") == "model_capacity":
+        if agent in PERSISTENT_AGENTS and (initial_record.get("failure") or {}).get("kind") == "model_capacity":
             registry.update_run(run_id, failure=None)
         process = subprocess.Popen(
             command,
-            stdin=subprocess.PIPE if codex_auth is not None else None,
+            stdin=subprocess.PIPE if agent_auth is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1446,9 +1515,9 @@ def _launch_one(
         exchange_stop, exchange_thread = _start_eval_exchange(
             config, registry, run_id, workspace
         )
-    if codex_auth is not None:
+    if agent_auth is not None:
         assert process.stdin is not None
-        process.stdin.write(codex_auth)
+        process.stdin.write(agent_auth)
         process.stdin.close()
     step_usage: dict[int, dict[str, int]] = {}
     policy_violation: dict[str, Any] | None = None
@@ -1478,8 +1547,20 @@ def _launch_one(
             },
         )
         if isinstance(event, dict):
-            if event.get("event") == "codex_model_available" and run_id == cancellation.canary_run_id:
+            if (event.get("event") in {"codex_model_available", "claude_model_available"}
+                    and run_id == cancellation.canary_run_id):
                 cancellation.resume_ready.set()
+            if agent == "claude-persistent" and event.get("event") == "claude_capacity_checkpoint":
+                error = event.get("error")
+                if isinstance(error, dict):
+                    capacity_error = _ModelCapacityError(run_id, error, line_number)
+                    cancellation.cancel(capacity_error)
+                    registry.update_run(
+                        run_id, status="infra_failed", failure=capacity_error.failure,
+                    )
+                    print(str(capacity_error), file=sys.stderr, flush=True)
+                    _stop_agent_containers([run])
+                    break
             if agent in {"codex", "codex-persistent"}:
                 if agent == "codex-persistent":
                     error = event.get("error") if event.get("event") == "codex_capacity_checkpoint" else None
@@ -1547,11 +1628,11 @@ def _launch_one(
         exchange_stop.set()
     if exchange_thread is not None:
         exchange_thread.join(timeout=1)
-    if agent in submission_usage.CODEX_AGENTS:
+    if agent in submission_usage.AGENTS:
         # The request checkpoint omits the submitting response (see submission_usage); record it now that the
         # rollout holds every response's usage. Never fail the run over this bookkeeping.
         try:
-            recorded = submission_usage.record(registry, run_id, _agent_home(registry, run_id, agent))
+            recorded = submission_usage.record(registry, run_id, _agent_home(registry, run_id, agent), agent)
         except Exception as exc:  # noqa: BLE001
             recorded = {"run_id": run_id, "error": f"{type(exc).__name__}: {exc}"}
         registry.update_run(run_id, submission_usage=recorded)
@@ -1675,7 +1756,7 @@ def launch(config: dict[str, Any]) -> int:
     )
     launch_error: BaseException | None = None
     cancellation = _LaunchCancellation()
-    if (config.get("agent") == "codex-persistent" and len(runnable) > 1
+    if (config.get("agent") in PERSISTENT_AGENTS and len(runnable) > 1
             and read_json(registry.root / "capacity.json", {}).get("status") == "available"):
         cancellation.canary_run_id = runnable[0]["run_id"]
         cancellation.resume_ready.clear()
@@ -1685,7 +1766,8 @@ def launch(config: dict[str, Any]) -> int:
             if status == 0 or registry.get_run(run["run_id"])["status"] in {"budget_exhausted", "turn_limit_exhausted"}:
                 cancellation.resume_ready.set()
             else:
-                cancellation.cancel(RuntimeError("first resumed Codex run failed; stopping recovery"))
+                name = "Claude" if config.get("agent") == "claude-persistent" else "Codex"
+                cancellation.cancel(RuntimeError(f"first resumed {name} run failed; stopping recovery"))
         return status
     capacity_cancelled: list[str] = []
     try:
@@ -1743,7 +1825,7 @@ def launch(config: dict[str, Any]) -> int:
     finally:
         _finish_token_watcher(watcher, launch_error=launch_error)
     if (isinstance(cancellation.error, _ModelCapacityError)
-            and config.get("agent") == "codex-persistent"):
+            and config.get("agent") in PERSISTENT_AGENTS):
         from .codex_persistent_runner import CAPACITY_EXIT, save_json
         resumable = [cancellation.error.run_id, *capacity_cancelled]
         paused = []

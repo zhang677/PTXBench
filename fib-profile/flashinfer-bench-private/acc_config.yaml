@@ -27,6 +27,15 @@ definition_config:
       dQ: 0.999
       dK: 0.999
       dV: 0.999
+  # Random inputs 
+  gdn_prefill_direct_gates_h96_d128_k_last:
+    per_output_required_matched_ratio:
+      new_state: 0.99999
+  gdn_bwd_h96_d128_k_last:
+    per_output_required_matched_ratio:
+      dk: 0.999
+      db: 0.999
+      dg: 0.995
 
 # Fraction of total HBM for observed occupancy plus the next task reservation.
 # Serve checks every task and verifies process/memory cleanup before replacement.

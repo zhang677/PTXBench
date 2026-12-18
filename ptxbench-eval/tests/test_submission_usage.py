@@ -98,3 +98,73 @@ def test_record_skips_runs_without_a_rollout(tmp_path):
     registry = make_run(tmp_path)
     result = su.record(registry, RUN, tmp_path / "codex_home" / RUN)
     assert result["recorded"] == 0 and result["skipped"] == "no Codex rollout"
+
+
+# --- Claude Code transcripts (agent=claude-persistent) ---
+
+def claude_entry(at, message_id, blocks, output, cache_read=900, session="s1"):
+    usage = {"input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": cache_read,
+             "output_tokens": output, "output_tokens_details": {"thinking_tokens": output // 2}}
+    return {"type": "assistant", "timestamp": at, "sessionId": session,
+            "message": {"id": message_id, "content": blocks, "usage": usage}}
+
+
+def bash(command):
+    return {"type": "tool_use", "name": "Bash", "input": {"command": command}}
+
+
+def write_claude_run(root, sessions, starts):
+    home = root / "claude_home" / RUN
+    for name, entries in sessions.items():
+        path = home / "persistent" / "config" / "projects" / "-workspace" / f"{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    raw = root / "raw_profile_events" / f"{RUN}.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_text("".join(json.dumps({"event": "evaluation_started", "action_id": a, "timestamp": t}) + "\n"
+                           for a, t in starts))
+    return home, raw
+
+
+def test_claude_submitting_call_is_included_with_final_usage(tmp_path):
+    home, raw = write_claude_run(tmp_path, {"s1": [
+        claude_entry("2026-12-17T21:39:30Z", "m1", [bash("cat /opt/ptxbench/workload.json")], 100),
+        # mentions and --help are not submissions
+        claude_entry("2026-12-17T21:39:40Z", "m2", [bash("ptxbench-eval --help; echo 'run ptxbench-eval later'")], 50),
+        # the submitting call is split into entries per block; usage repeats (final values)
+        claude_entry("2026-12-17T21:44:23Z", "m3", [{"type": "thinking", "thinking": ""}], 2475),
+        claude_entry("2026-12-17T21:44:24Z", "m3",
+                     [bash("timeout 590 ptxbench-eval /workspace/kernel.cu /opt/ptxbench/workload.json")], 2475),
+        # a later call (after feedback) must not count toward the first evaluation
+        claude_entry("2026-12-17T21:46:00Z", "m4", [{"type": "text", "text": "next"}], 9999),
+    ]}, [("a1", "2026-12-17T21:44:24.6Z")])
+    checkpoints, unresolved = su.claude_submission_usage(su.claude_transcripts(home), raw)
+    assert unresolved == []
+    usage = checkpoints["a1"]
+    assert usage["output_tokens"] == 100 + 50 + 2475
+    assert usage["thinking_tokens"] == 50 + 25 + 1237
+    assert usage["input_tokens"] == 3 * 1000 and usage["cache_read_tokens"] == 3 * 900
+    assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+    assert usage["source"] == "claude_transcript" and usage["message_id"] == "m3"
+    assert usage["semantics"] == su.SEMANTICS
+
+
+def test_claude_queued_evaluation_and_resumed_sessions(tmp_path):
+    home, raw = write_claude_run(tmp_path, {
+        "s1": [claude_entry("2026-12-17T10:00:00Z", "m1", [bash("ptxbench-eval /workspace/kernel.cu w.json &")], 10),
+               claude_entry("2026-12-17T10:00:10Z", "m2", [{"type": "text", "text": "waiting"}], 20)],
+        # a resumed attempt under a new session id continues the same run
+        "s2": [claude_entry("2026-12-17T11:00:00Z", "m3", [bash("ptxbench-eval /workspace/kernel.cu w.json")], 30)],
+    }, [("queued", "2026-12-17T10:30:00Z"), ("second", "2026-12-17T11:00:01Z"), ("orphan", "2026-12-17T09:00:00Z")])
+    checkpoints, unresolved = su.claude_submission_usage(su.claude_transcripts(home), raw)
+    assert unresolved == ["orphan"]
+    # the queued evaluation counts only through its launching call, not the waiting one
+    assert checkpoints["queued"]["output_tokens"] == 10
+    assert checkpoints["second"]["output_tokens"] == 10 + 20 + 30
+
+
+def test_claude_record_reports_missing_transcript(tmp_path):
+    registry = Registry(tmp_path)
+    registry.raw_events_path(RUN).write_text("")
+    result = su.record(registry, RUN, tmp_path / "claude_home" / RUN, "claude-persistent")
+    assert result["skipped"] == "no Claude transcript"

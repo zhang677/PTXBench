@@ -29,6 +29,8 @@ except ImportError:  # Standalone scripts in the agent image.
     import codex_runner as base
 
 CAPACITY_EXIT = 75
+# Agents whose runners checkpoint, exit CAPACITY_EXIT, and resume their session.
+PERSISTENT_AGENTS = frozenset({"codex-persistent", "claude-persistent"})
 CONTINUE_PROMPT = (
     "Continue the existing task from its saved conversation and workspace. "
     "Read /workspace/.ptxbench-resume.json if present: it contains feedback "
@@ -65,8 +67,9 @@ class CapacitySettings:
         values = config.get("codex_persistent", {})
         if not isinstance(values, dict) or set(values) - cls.__dataclass_fields__.keys():
             raise ValueError("invalid codex_persistent settings")
-        if values and config.get("agent") != "codex-persistent":
-            raise ValueError("codex_persistent settings require agent=codex-persistent")
+        if values and config.get("agent") not in PERSISTENT_AGENTS:
+            raise ValueError("codex_persistent settings require a persistent agent "
+                             "(codex-persistent or claude-persistent)")
         settings = cls(**values)
         if settings.gpu_policy not in {"retain", "release"}:
             raise ValueError("codex_persistent.gpu_policy must be retain or release")
@@ -231,17 +234,21 @@ def probe_model(config):
     """One short inference using the same image, login, model, and service tier."""
     from . import launcher
     settings = CapacitySettings.from_config(config)
+    agent = launcher._agent_kind(config)
+    claude = agent == "claude-persistent"
     command = ["docker", "run", "--rm", "--name", "ptxbench-capacity-" +
                hashlib.sha256(config["experiment_root"].encode()).hexdigest()[:12],
                "--network", "host", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=64m",
-               *launcher._agent_container_tmpfs_args("codex"), "-i", config["agent_image"],
-               "ptxbench-codex-persistent", "--probe", "--model", config["model"],
-               "--print-timeout", str(settings.probe_timeout_seconds)]
-    for key, flag in (("effort", "--effort"), ("serviceTier", "--service-tier")):
+               *launcher._agent_container_tmpfs_args("claude-persistent" if claude else "codex"),
+               "-i", config["agent_image"],
+               "ptxbench-claude-persistent" if claude else "ptxbench-codex-persistent",
+               "--probe", "--model", config["model"],
+               "--print-timeout", f"{settings.probe_timeout_seconds}s"]
+    for key, flag in (("effort", "--effort"), *(() if claude else (("serviceTier", "--service-tier"),))):
         if config.get(key):
             command += [flag, config[key]]
     try:
-        result = subprocess.run(command, input=launcher._codex_plan_auth(config),
+        result = subprocess.run(command, input=launcher._agent_auth(config, agent),
                                 capture_output=True, text=True,
                                 timeout=settings.probe_timeout_seconds + 15)
     finally:
@@ -302,7 +309,7 @@ def supervise(config, *, acquire, release, run_attempt, heartbeat=lambda: None,
         acquire()
         while True:
             status = run_attempt()
-            if status != CAPACITY_EXIT or config["agent"] != "codex-persistent":
+            if status != CAPACITY_EXIT or config["agent"] not in PERSISTENT_AGENTS:
                 return status
             if settings.gpu_policy == "release":
                 release()
