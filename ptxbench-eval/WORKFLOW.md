@@ -257,6 +257,26 @@ installs Triton via `fib-profile/scripts/entrypoint.sh`. Preparation records the
 integration example's hash, and preparation/launch reject example drift for an
 existing run.
 
+### Disable candidate-side autotuning
+
+Set `"kernel_policy": "autotune-banned-v1"` at the top level of a Triton
+coding-agent config. Omitting the field or using `"default"` leaves the
+usual evaluation behavior in place. The policy applies to every run regardless
+of prompt tag. For matching guidance, the bundled prompt hub includes
+`triton-hopper-autotune-banned-v1` and `triton-blackwell-autotune-banned-v1`.
+
+The gateway uses the multiturn source verifier before submitting code to the
+profiling service. It rejects autotuner, benchmark and timer references, and
+declines code it cannot check statically. Explicit launch parameters and
+deterministic metadata heuristics are allowed. This is a conservative static
+check and cannot rule out every possible runtime search.
+
+Each rejection consumes one turn. Private trajectory observations store
+`extra.verification` for both accepted and rejected sources. The verifier
+SHA-256 identifies the implementation for auditing. A changed or missing
+digest does not block a run. The gateway must support the selected policy ID.
+When enforcement rules change, assign a new policy ID and use a fresh
+experiment root.
 
 ## Error diagnostics
 
@@ -272,3 +292,19 @@ No separate CuTeDSL diagnostics tag or configuration field is required.
 Submitted-source excerpts are matched to traceback paths, so library frames are
 not relabeled as lines in `kernel.py` or `kernel.cu`. Sanitizer checks and FLA
 backend selection are unchanged, including `FLA_TILELANG=0` in the LA references.
+
+## Sandboxed local commands in AGY
+
+Set `"agent": "agy"`, `"disable_web": true` and `"agy_sandbox_shell": true` at
+the top level to enable local file discovery with `ls`, `find` and `grep`.
+Use a new experiment directory and rebuild the Antigravity image with
+`agy_version` set to `1.6.1` in the AccRL launcher. Existing no-web configs
+default to file tools only. Both modes submit through the fixed-path
+`ptxbench-eval/evaluate_kernel` MCP tool.
+
+Use this option on a Linux host that supports nested user namespaces.
+The launcher uses the same Docker security options as the Claude runner
+so AGY can mount a private proc filesystem. It stops the agent if AGY
+reports a permission mode other than `proceed-in-sandbox`. The Bash startup
+file removes the model credential from command environments and checks for
+a separate network namespace. The AGY process still connects to its provider.

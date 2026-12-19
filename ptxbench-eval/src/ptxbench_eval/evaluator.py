@@ -4,6 +4,7 @@ import copy
 import hashlib
 from typing import Any
 
+from .candidate_policy import AUTOTUNE_BANNED, rejection_feedback, verify_candidate
 from .compiler import compile_source
 from .python_kernel import validation_error as python_validation_error
 from .events import RawEventLog
@@ -70,6 +71,8 @@ class Evaluator:
         if not isinstance(source, str) or not source.strip():
             raise ContractError("source must be a non-empty string")
         record = self.registry.authenticate(run_id, token)
+        if "kernel_policy" in payload:
+            raise ContractError("kernel_policy is controlled by the prepared run")
         if "task_view" in payload:
             raise ContractError("task_view is controlled by the prepared run")
         if record.get("feedback_style", "default") != self.feedback_style:
@@ -163,11 +166,21 @@ class Evaluator:
         usage_snapshot: dict[str, Any] | None,
     ) -> dict[str, Any]:
         language = manifest.data["language"]
+        policy = (record.get("artifact_provenance") or {}).get("kernel_policy")
+        verification = None
+        validation = None
+        if policy is not None:
+            if language != "triton" or not isinstance(policy, dict) or policy.get("id") != AUTOTUNE_BANNED:
+                raise EvaluationInfrastructureError("Prepared kernel_policy differs from gateway")
+            verification = verify_candidate(source, policy["id"])
+            if verification["status"] != "passed":
+                validation = rejection_feedback(verification)
         is_python = language in {"cutedsl", "triton"}
-        validation = (
-            python_validation_error(source, language="CuTeDSL" if language == "cutedsl" else "Triton")
-            if is_python else validation_error(source)
-        )
+        if not validation:
+            validation = (
+                python_validation_error(source, language="CuTeDSL" if language == "cutedsl" else "Triton")
+                if is_python else validation_error(source)
+            )
         log.emit("source_validation_completed", rejected=bool(validation), feedback=validation)
         compile_result: dict[str, Any] = {
             "ok": False,
@@ -294,6 +307,7 @@ class Evaluator:
             usage_snapshot=usage_snapshot,
             replay_count=replay_count,
             recovery_count=recovery_count,
+            verification=verification,
         )
         # Return only this allowlist to every transport, including idempotent
         # replay. Full evidence stays in the private trajectory above.

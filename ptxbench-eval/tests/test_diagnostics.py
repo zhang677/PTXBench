@@ -97,7 +97,9 @@ def backend_debug():
     for name, attrs in {
         "flashinfer_bench.agents.sanitizer": {
             "VALID_SANITIZER_TYPES": [], "SanitizerType": str, "_build_sanitizer_command": None},
-        "flashinfer_bench.data": {"Solution": object, "TraceSet": object, "Workload": object},
+        "flashinfer_bench.agents._definition": {"resolve_definition": None},
+        "flashinfer_bench.data": {
+            "Definition": object, "Solution": object, "TraceSet": object, "Workload": object},
         "flashinfer_bench.utils": {"run_managed_subprocess": None},
     }.items():
         module = ModuleType(name)

@@ -33,7 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from common import GPU_ARCH_NVCC, LLM_CONTEXT_POLICIES  # noqa: E402
 from candidate_policy import (  # noqa: E402
-    POLICIES, VERIFIER_SHA256, validate_policy, validate_policy_tag,
+    POLICIES, validate_policy, validate_policy_tag,
 )
 from launcher_utils import (  # noqa: E402
     InfraAbort,
@@ -295,15 +295,10 @@ def validate_kernel_policies(experiments, language: str, requested: str | None =
         validate_policy_tag(policy, item.get("prompt_tag"))
         if requested is not None and requested != policy:
             raise ValueError(f"exp_{index:03d}: --kernel-policy differs from config/plan; use a fresh root and matching config.")
-        if policy != "default" and item.get("verifier_sha256") != VERIFIER_SHA256:
-            raise ValueError(f"exp_{index:03d}: verifier hash differs from config/plan; prepare a fresh experiment version.")
 
 
-def _plan_without_turns(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    stripped = []
-    for entry in plan:
-        stripped.append({key: value for key, value in entry.items() if key != "num_turns"})
-    return stripped
+def _plan_identity(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k not in ("num_turns", "verifier_sha256")}
 
 
 def _plan_turns(plan: list[dict[str, Any]]) -> list[Any]:
@@ -332,16 +327,12 @@ def validate_extend_plan(current_plan: list[dict[str, Any]], new_plan: list[dict
             f"plan length changed: current has {len(current_plan)} entries, "
             f"new has {len(new_plan)} entries"
         )
-    if _plan_without_turns(current_plan) != _plan_without_turns(new_plan):
-        for idx, (current_entry, new_entry) in enumerate(zip(current_plan, new_plan)):
-            if {k: v for k, v in current_entry.items() if k != "num_turns"} != {
-                k: v for k, v in new_entry.items() if k != "num_turns"
-            }:
-                raise ValueError(
-                    "new plan differs from current plan in fields other than num_turns "
-                    f"at entry {idx}: current={current_entry}, new={new_entry}"
-                )
-        raise ValueError("new plan differs from current plan in fields other than num_turns")
+    for idx, (current_entry, new_entry) in enumerate(zip(current_plan, new_plan)):
+        if _plan_identity(current_entry) != _plan_identity(new_entry):
+            raise ValueError(
+                "new plan differs from current plan in fields other than num_turns or verifier_sha256 "
+                f"at entry {idx}: current={current_entry}, new={new_entry}"
+            )
     if _plan_turns(current_plan) == _plan_turns(new_plan):
         raise ValueError("new plan has the same num_turns values as the current plan")
     for idx, (current_turns, new_turns) in enumerate(zip(_plan_turns(current_plan), _plan_turns(new_plan))):

@@ -1,0 +1,6 @@
+#!/bin/sh
+# AGY needs the model provider, but its shell must have a private network.
+set -eu
+PTXBENCH_AGENT_NETNS=$(readlink /proc/self/ns/net)
+export PTXBENCH_AGENT_NETNS BASH_ENV=/usr/local/etc/agy-bashenv
+exec "$@"

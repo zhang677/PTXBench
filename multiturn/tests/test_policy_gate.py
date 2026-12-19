@@ -52,7 +52,7 @@ class PolicyGateTest(unittest.TestCase):
 
     def test_policy_identity_is_bound_before_evaluation(self) -> None:
         for change in (
-            {"verifier_sha256": "wrong"},
+            {"kernel_policy": "autotune-banned-v2"},
             {"prompt_tag": "triton-blackwell"},
             {"language": "cuda"},
         ):
@@ -71,13 +71,24 @@ class PolicyGateTest(unittest.TestCase):
         expected = {"output": "ok", "returncode": 0, "exception_info": ""}
         self.assertIs(evaluate_candidate(config, "pass\n", lambda _: expected), expected)
 
-    def test_resume_requires_the_same_policy_verifier_and_prompt(self) -> None:
+    def test_verifier_digest_is_audit_metadata(self) -> None:
+        config = dict(POLICY_CONFIG)
+        saved = {"info": {"kernel_policy": policy_record(config, "prompt-hash")}}
+        for digest in ("stale", None):
+            with self.subTest(digest=digest):
+                for item in (config, saved["info"]["kernel_policy"]):
+                    if digest is None:
+                        item.pop("verifier_sha256")
+                    else:
+                        item["verifier_sha256"] = digest
+                validate_resume_policy(config, "prompt-hash", saved)
+                self.assertEqual(policy_record(config, "prompt-hash")["verifier_sha256"], VERIFIER_SHA256)
+
+    def test_resume_requires_the_same_policy_and_prompt(self) -> None:
         saved = {"info": {"kernel_policy": policy_record(POLICY_CONFIG, "prompt-hash")}}
         validate_resume_policy(POLICY_CONFIG, "prompt-hash", saved)
-        for changed in (
-            {"info": {"kernel_policy": {**saved["info"]["kernel_policy"], "verifier_sha256": "wrong"}}},
-            {"info": {"kernel_policy": {"id": "default"}}},
-        ):
+        for policy in ("default", "autotune-banned-v2"):
+            changed = {"info": {"kernel_policy": {**saved["info"]["kernel_policy"], "id": policy}}}
             with self.assertRaises(ValueError):
                 validate_resume_policy(POLICY_CONFIG, "prompt-hash", changed)
         with self.assertRaises(ValueError):

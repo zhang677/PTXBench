@@ -31,6 +31,8 @@ RUN apt-get update && \
     usermod --login agent --home /home/agent --move-home --shell /bin/bash ubuntu
 
 COPY --from=client-build /out/ptxbench-eval /usr/local/bin/ptxbench-eval
+COPY --chmod=0555 ptxbench-eval/docker/ptxbench-agy-sandbox /usr/local/bin/ptxbench-agy-sandbox
+COPY --chmod=0444 ptxbench-eval/docker/agy-bashenv /usr/local/etc/agy-bashenv
 COPY --from=antigravity-build /usr/local/bin/agy /usr/local/bin/agy
 COPY ptxbench-eval/src/ptxbench_eval/eval_mcp_server.py /usr/local/bin/ptxbench-eval-mcp
 RUN chmod 0111 /usr/local/bin/ptxbench-eval && \

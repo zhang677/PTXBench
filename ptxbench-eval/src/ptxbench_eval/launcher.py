@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import requests
 
+from .candidate_policy import policy_metadata, validate_policy
 from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
@@ -29,16 +30,35 @@ from .util import append_jsonl, atomic_write_json, json_digest, read_json, utc_n
 
 
 def resolve_run_options(config: dict[str, Any]) -> dict[str, Any]:
-    """Validate experiment-wide limits and apply an optional shared context tag."""
+    """Validate experiment-wide options and apply an optional shared context tag."""
     validate_token_budget_accounting(config.get("token_budget_accounting", "default"))
+    shell = config.get("agy_sandbox_shell", False)
+    if not isinstance(shell, bool):
+        raise ValueError("agy_sandbox_shell must be true or false")
+    if shell and (_agent_kind(config) != "agy" or not _disable_web(config)):
+        raise ValueError("agy_sandbox_shell requires agent=agy and disable_web=true")
+    validate_policy(config.get("kernel_policy", "default"), config.get("language"))
     for run in config.get("runs") or []:
-        for key in ("token_budget", "token_budget_accounting", "max_turns"):
+        for key in ("token_budget", "token_budget_accounting", "max_turns", "kernel_policy", "agy_sandbox_shell"):
             if key in run:
                 raise ValueError(f"{key} is experiment-wide and must be set at the top level")
     if "prompt_tag" not in config:
         return config
     tag = _required_config_string(config, "prompt_tag")
     return dict(config, runs=[dict(run, prompt_tag=tag) for run in config.get("runs", [])])
+
+
+def _kernel_policy(config: dict[str, Any]) -> dict[str, str] | None:
+    """Keep legacy runs without policy provenance equivalent to the default."""
+    policy = config.get("kernel_policy", "default")
+    return None if policy == "default" else policy_metadata(policy)
+
+
+def _matches_kernel_policy(saved: Any, expected: dict[str, str] | None) -> bool:
+    """The policy ID defines compatibility. The digest records the implementation."""
+    if expected is None:
+        return saved is None
+    return isinstance(saved, dict) and saved.get("id") == expected["id"]
 
 
 def _iterative_prompt(config: dict[str, Any]) -> bool:
@@ -422,27 +442,43 @@ def _agent_harness(agent: str) -> str:
 _AGY_NO_WEB_AGENT = "ptxbench-no-web"
 
 
-def _agy_no_web_agent_definition() -> str:
-    return """---
-name: ptxbench-no-web
-description: Implements and evaluates one PTXBench CUDA kernel without web or shell access.
-tools:
-  - list_dir
+def _agy_no_web_agent_definition(*, sandbox_shell: bool = False) -> str:
+    if sandbox_shell:
+        tools = "  - read_file\n  - write_file\n  - edit_file\n  - run_command"
+        policy = "sandbox"
+        scope = "with sandboxed local commands"
+        instructions = (
+            "Work only with files under /workspace and the provided workload.\n"
+            "Use sandboxed commands such as ls, find, and grep to discover local files.\n"
+            "Do not request unsandboxed commands. Do not use browser, URL-reading, "
+        )
+    else:
+        tools = """  - list_dir
   - view_file
   - grep_search
   - write_to_file
   - replace_file_content
-  - multi_replace_file_content
+  - multi_replace_file_content"""
+        policy = "off"
+        scope = "without web or shell access"
+        instructions = (
+            "Work only with the files under /workspace. Do not use terminal, command,\n"
+            "browser, URL-reading, "
+        )
+    return f"""---
+name: ptxbench-no-web
+description: Implements and evaluates one PTXBench CUDA kernel {scope}.
+tools:
+{tools}
 mainAgent: true
 subagent: false
 inheritMcp: true
-commandExecutionPolicy: off
+commandExecutionPolicy: {policy}
 ---
 
 # PTXBench no-web agent
 
-Work only with the files under /workspace. Do not use terminal, command,
-browser, URL-reading, web-search, subagent, or external-network tools.
+{instructions}web-search, subagent, or external-network tools.
 
 Create and revise /workspace/kernel.cu with the file tools. Evaluate it only by
 calling the `ptxbench-eval` MCP server's `evaluate_kernel` tool. That tool
@@ -553,6 +589,9 @@ def _agent_argv(config: dict[str, Any], prompt: str) -> list[str]:
         return command
     if agent == "agy":
         command = ["agy", "-p", prompt, "--model", config["model"]]
+        if config.get("agy_sandbox_shell"):
+            # Avoid AGY's auto mode, which can approve commands outside the sandbox.
+            command = ["ptxbench-agy-sandbox", *command, "--sandbox", "--mode", "accept-edits"]
         effort = config.get("effort")
         if effort:
             command.extend(["--effort", effort])
@@ -613,10 +652,18 @@ def _prompt_for_agent(
     add_goal_command: bool = False,
     disable_web: bool = False,
     evaluation_via_mcp: bool = False,
+    agy_sandbox_shell: bool = False,
 ) -> str:
     prompt = base_prompt
     if disable_web:
-        if agent == "agy":
+        if agy_sandbox_shell:
+            policy = (
+                "Use local files only. Use sandboxed commands such as ls, find, and grep "
+                "to discover the available headers. Never request unsandboxed execution. "
+                "Do not use web search, browser, URL-reading, or network tools. "
+                "Submit only through the `ptxbench-eval` MCP server's `evaluate_kernel` tool."
+            )
+        elif agent == "agy":
             policy = (
                 "Don't use web search. Only refer to local files.\n"
                 "Do not use browser, URL-reading, terminal, or command tools. The only "
@@ -754,6 +801,7 @@ Keep optimizing after correctness.
 
 def prepare(config: dict[str, Any]) -> Registry:
     config = resolve_run_options(config)
+    kernel_policy = _kernel_policy(config)
     accounting = config.get("token_budget_accounting", "default")
     validate_language_contract(config)
     cutedsl_source = _cutedsl_source(config)
@@ -808,7 +856,13 @@ def prepare(config: dict[str, Any]) -> Registry:
             add_goal_command=add_goal_command,
             disable_web=disable_web,
             evaluation_via_mcp=codex_use_mcp,
+            agy_sandbox_shell=config.get("agy_sandbox_shell", False),
         )
+        if kernel_policy:
+            prompt += (
+                "\nDo not use Triton autotuning, benchmarking or timing in the submission. "
+                "Use explicit launch parameters or deterministic tensor metadata heuristics.\n"
+            )
         extra_user_prompt_tag = run.get("extra_user_prompt_tag")
         extra_user_prompt_sources: list[tuple[str, Path]] = []
         if extra_user_prompt_tag is not None:
@@ -858,6 +912,8 @@ def prepare(config: dict[str, Any]) -> Registry:
             if existing.get("model") != config["model"]:
                 raise ValueError(f"existing run {run_id} has a different model")
             existing_provenance = existing.get("artifact_provenance") or {}
+            if not _matches_kernel_policy(existing_provenance.get("kernel_policy"), kernel_policy):
+                raise ValueError(f"existing run {run_id} has a different kernel_policy")
             if existing_provenance.get("cutedsl_source") != cutedsl_source:
                 raise ValueError(f"existing run {run_id} has different CuTeDSL source")
             expected_context_files = [
@@ -904,6 +960,8 @@ def prepare(config: dict[str, Any]) -> Registry:
         context_provenance = _materialize_prompt_context(
             workspace, context_sources, example_source_path, language=config["language"]
         )
+        if kernel_policy:
+            context_provenance["kernel_policy"] = kernel_policy
         if cutedsl_source is not None:
             (workspace / "cutedsl").mkdir(exist_ok=True)
             context_provenance["cutedsl_source"] = cutedsl_source
@@ -946,9 +1004,12 @@ def prepare(config: dict[str, Any]) -> Registry:
             settings.parent.mkdir(parents=True, exist_ok=True)
             settings_payload: dict[str, Any] = {"modelProvider": "gemini"}
             if disable_web:
+                sandbox_shell = config.get("agy_sandbox_shell", False)
+                if sandbox_shell:
+                    settings_payload.update(agentMode="accept-edits", toolPermission="proceed-in-sandbox")
                 settings_payload.update(
                     {
-                        "enableTerminalSandbox": False,
+                        "enableTerminalSandbox": sandbox_shell,
                         "internetPolicy": "deny",
                         "permissions": {
                             "allow": [
@@ -958,8 +1019,8 @@ def prepare(config: dict[str, Any]) -> Registry:
                                 "mcp(ptxbench-eval/evaluate_kernel)",
                             ],
                             "deny": [
-                                "command(*)",
-                                "unsandboxed(*)",
+                                # In AGY 1.6, unsandboxed(*) also denies sandboxed commands.
+                                *(["download_url(*)"] if sandbox_shell else ["command(*)", "unsandboxed(*)"]),
                                 "read_url(*)",
                                 "execute_url(*)",
                             ],
@@ -992,7 +1053,7 @@ def prepare(config: dict[str, Any]) -> Registry:
                     / "agent.md"
                 )
                 agent_definition.parent.mkdir(parents=True, exist_ok=True)
-                definition = _agy_no_web_agent_definition()
+                definition = _agy_no_web_agent_definition(sandbox_shell=sandbox_shell)
                 if _iterative_prompt(config):
                     definition = definition.replace("complete feedback", "a response")
                 if config["language"] in {"cutedsl", "triton"}:
@@ -1084,6 +1145,9 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
             )
         snapshot = WorkloadManifest.parse(read_json(registry.manifest_path(run_id)))
         run_record = registry.get_run(run_id)
+        saved_policy = (run_record.get("artifact_provenance") or {}).get("kernel_policy")
+        if not _matches_kernel_policy(saved_policy, _kernel_policy(config)):
+            raise ValueError(f"prepared run {run_id} has a different kernel_policy")
         if run_record.get("token_budget_accounting", "default") != accounting:
             raise ValueError(f"prepared run {run_id} has a different token_budget_accounting")
         if (run_record.get("artifact_provenance") or {}).get("cutedsl_source") != cutedsl_source:
@@ -1343,9 +1407,10 @@ def _container_name(run_id: str) -> str:
 
 
 def _agent_container_security_args(
-    agent: str, *, disable_web: bool = False
+    agent: str, *, disable_web: bool = False, agy_sandbox_shell: bool = False
 ) -> list[str]:
-    if agent not in _CLI_AGENTS:
+    nested_agy = agent == "agy" and disable_web and agy_sandbox_shell
+    if agent not in _CLI_AGENTS and not nested_agy:
         return []
     args = [
         "--security-opt",
@@ -1353,8 +1418,8 @@ def _agent_container_security_args(
         "--security-opt",
         "apparmor=unconfined",
     ]
-    if agent == "claude-persistent":
-        # Claude Code's bubblewrap sandbox mounts a fresh /proc, which Docker's
+    if agent == "claude-persistent" or nested_agy:
+        # Both sandboxes mount a fresh /proc, which Docker's
         # masked system paths would otherwise forbid.
         args += ["--security-opt", "systempaths=unconfined"]
     return args
@@ -1601,7 +1666,9 @@ def _launch_session(
         "/tmp:rw,exec,nosuid,size=512m",
         *_agent_container_tmpfs_args(agent),
         *persistent_mount,
-        *_agent_container_security_args(agent, disable_web=disable_web),
+        *_agent_container_security_args(
+            agent, disable_web=disable_web, agy_sandbox_shell=config.get("agy_sandbox_shell", False)
+        ),
         *agent_runtime_args,
         *evaluator_args,
         "-v",
@@ -1651,6 +1718,7 @@ def _launch_session(
     agy_result_event: dict[str, Any] | None = None
     agy_permission_denial: str | None = None
     agy_delivered = False
+    sandbox_required = config.get("agy_sandbox_shell", False)
     codex_goal_warning: dict[str, Any] | None = None
     codex_goal_warning_notice: str | None = None
     capacity_error: _ModelCapacityError | None = None
@@ -1719,6 +1787,14 @@ def _launch_session(
                         flush=True,
                     )
             if agent == "agy":
+                if sandbox_required and event.get("event") == "init":
+                    mode = (event.get("init") or {}).get("permission_mode")
+                    if mode != "proceed-in-sandbox":
+                        registry.update_run(run_id, status="infra_failed", failure={
+                            "kind": "agy_sandbox_unavailable", "permission_mode": mode,
+                        })
+                        _stop_agent_containers([run])
+                        break
                 if event.get("event") == "result":
                     agy_result_event = event
                 step = event.get("step_update") or {}

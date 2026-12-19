@@ -11,7 +11,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from multiturn.candidate_policy import (
-    VERIFIER_SHA256,
     policy_metadata,
     rejection_feedback,
     validate_policy,
@@ -25,8 +24,6 @@ def validate_config(config: Mapping[str, Any]) -> str:
     policy = config.get("kernel_policy", "default")
     validate_policy(policy, config["language"])
     validate_policy_tag(policy, config.get("prompt_tag"))
-    if policy != "default" and config.get("verifier_sha256") != VERIFIER_SHA256:
-        raise ValueError("Policy verifier hash differs from the experiment config; use a fresh experiment version.")
     return policy
 
 
@@ -39,11 +36,13 @@ def policy_record(config: Mapping[str, Any], prompt_sha256: str) -> dict[str, st
 def validate_resume_policy(
     config: Mapping[str, Any], prompt_sha256: str, trajectory: Mapping[str, Any]
 ) -> None:
-    """Reject a resume whose policy, verifier, or model-visible prompt changed."""
+    """Reject a resume whose policy or model-visible prompt changed."""
     policy = validate_config(config)
     saved = trajectory.get("info", {}).get("kernel_policy", {"id": "default"})
-    if saved.get("id") != policy or (policy != "default" and saved != policy_record(config, prompt_sha256)):
-        raise ValueError("Resume kernel policy/verifier differs from the saved trajectory; use a fresh experiment root.")
+    if not isinstance(saved, Mapping) or saved.get("id") != policy or (
+        policy != "default" and saved.get("prompt_sha256") != prompt_sha256
+    ):
+        raise ValueError("Resume kernel policy or prompt differs from the saved trajectory. Use a fresh experiment root.")
 
 
 def evaluate_candidate(

@@ -431,3 +431,34 @@ def test_persistent_weighted_budget_on_resume_and_exit(batch, inputs, expected):
     if expected == "budget_exhausted":
         assert record["budget_crossing"]["process_ended_before_watcher_stop"]
         assert record["budget_crossing"]["overshoot"] == 0
+
+
+@pytest.mark.parametrize("mode", ["request-review", "auto", None])
+def test_agy_stops_on_missing_sandbox(batch, monkeypatch, mode):
+    batch.config.update(agent="agy", disable_web=True, agy_sandbox_shell=True)
+    monkeypatch.setattr(launcher, "_start_eval_exchange", lambda *args: (None, None))
+    init = {"event": "init", "init": {"permission_mode": mode}}
+    agent = batch.add("sandbox", events=[init], hang=True)
+    assert launcher.launch(batch.config) == 1
+    record = batch.registry.get_run("sandbox")
+    assert agent.stopped.is_set()
+    assert record["status"] == "infra_failed"
+    assert record["failure"]["kind"] == "agy_sandbox_unavailable"
+
+
+def test_agy_bash_startup_blocks_outer_network_and_clears_key():
+    import os
+    import subprocess
+    from pathlib import Path
+
+    namespace = Path("/proc/self/ns/net")
+    if not namespace.exists():
+        pytest.skip("Linux network namespaces required")
+    startup = Path(__file__).resolve().parents[1] / "docker/agy-bashenv"
+    env = dict(os.environ, BASH_ENV=str(startup), GEMINI_API_KEY="test-only",
+               PTXBENCH_AGENT_NETNS=os.readlink(namespace))
+    blocked = subprocess.run(["bash", "-c", "echo unexpected"], env=env, capture_output=True)
+    assert blocked.returncode == 125 and not blocked.stdout
+    env["PTXBENCH_AGENT_NETNS"] = "simulated-outer-namespace"
+    subprocess.run(["bash", "-c", 'test -z "$GEMINI_API_KEY" && test -z "$BASH_ENV"'],
+                   env=env, check=True)

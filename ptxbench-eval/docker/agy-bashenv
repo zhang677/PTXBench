@@ -1,0 +1,12 @@
+# AGY launches noninteractive Bash with the CLI's environment.
+unset GEMINI_API_KEY BASH_ENV
+netns=$(readlink /proc/self/ns/net) || exit 125
+if [[ -z ${PTXBENCH_AGENT_NETNS:-} || $netns == "$PTXBENCH_AGENT_NETNS" ]]; then
+    echo 'PTXBench requires an isolated AGY command network namespace' >&2
+    exit 125
+fi
+unset PTXBENCH_AGENT_NETNS netns
+# Replace the original Bash process, including its inherited environment.
+if [[ -n ${BASH_EXECUTION_STRING:-} ]]; then
+    exec /bin/bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+fi

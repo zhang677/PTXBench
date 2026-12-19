@@ -203,6 +203,15 @@ def build_images(config):
     else:
         for _, image in dockerfiles:
             run('docker', 'image', 'inspect', image, stdout=subprocess.DEVNULL)
+    if config.get('kernel_policy', 'default') != 'default':
+        # A Git-built or cached gateway may predate the local launcher's policy support.
+        try:
+            run('docker', 'run', '--rm', '--network', 'none', '--entrypoint',
+                'python', config['gateway_image'], '-c',
+                'import sys; from ptxbench_eval.candidate_policy import validate_policy; '
+                'validate_policy(sys.argv[1], sys.argv[2])', config['kernel_policy'], config['language'])
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"gateway image does not support kernel_policy {config['kernel_policy']!r}") from exc
     if agent_kind == 'codex' and config.get('codex_version'):
         version = output('docker', 'run', '--rm', '--network', 'none', '--entrypoint',
                          'codex', config['agent_image'], '--version')

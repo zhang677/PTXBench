@@ -393,6 +393,7 @@ class Registry:
         usage_snapshot: dict[str, Any] | None,
         replay_count: int,
         recovery_count: int = 0,
+        verification: dict[str, Any] | None = None,
     ) -> None:
         run = self.get_run(run_id)
         feedback_style = validate_feedback_style(run.get("feedback_style", "default"))
@@ -447,6 +448,10 @@ class Registry:
                     },
                 },
             }
+            if verification is not None:
+                evaluation["extra"]["verification"] = verification
+                if verification["status"] != "passed":
+                    evaluation["extra"]["event"] = "kernel_policy_rejected"
             trajectory["messages"].extend([assistant, evaluation])
             atomic_write_json(path, trajectory)
             self._export_success(run_id, trajectory, run["manifest"]["language"])

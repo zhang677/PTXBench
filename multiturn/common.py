@@ -1328,12 +1328,10 @@ def _run_main_impl(args, system_prompt: str) -> None:
     # Reject policy changes before constructing a container or model client.
     if args.resume_trajectory:
         saved_policy = json.loads(Path(args.resume_trajectory).read_text()).get("info", {}).get("kernel_policy", {"id": "default"})
-        if saved_policy.get("id") != kernel_policy or (
-            kernel_policy != "default" and saved_policy != {
-                **policy_metadata(kernel_policy), "prompt_sha256": prompt_sha256,
-            }
+        if not isinstance(saved_policy, dict) or saved_policy.get("id") != kernel_policy or (
+            kernel_policy != "default" and saved_policy.get("prompt_sha256") != prompt_sha256
         ):
-            raise ValueError("Resume kernel policy/verifier differs from the saved trajectory; use a fresh experiment root.")
+            raise ValueError("Resume kernel policy or prompt differs from the saved trajectory. Use a fresh experiment root.")
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

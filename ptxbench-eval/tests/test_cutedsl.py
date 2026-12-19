@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from ptxbench_eval.candidate_policy import AUTOTUNE_BANNED, VERIFIER_SHA256
 from ptxbench_eval.cutedsl import source_snapshot
 from ptxbench_eval.python_kernel import validation_error
 from ptxbench_eval.codex_runner import _ptxbench_mcp_server_config
-from ptxbench_eval.evaluator import Evaluator
+from ptxbench_eval.evaluator import EvaluationInfrastructureError, Evaluator
 from ptxbench_eval.eval_mcp_server import _evaluate_kernel, _handle_request
 from ptxbench_eval.launcher import (
     _cutedsl_mount_args, _evaluator_container_args, _registry_for_launch, prepare,
@@ -393,6 +394,79 @@ def test_triton_preflight_accepts_example_and_labels_shortcuts():
     assert "Triton" in feedback and "torch.mm" in feedback
 
 
+@pytest.mark.parametrize("agent", ["agy", "codex-persistent", "claude-persistent"])
+def test_triton_kernel_policy_is_bound_to_run_independently_of_prompt(tmp_path, agent):
+    write_inputs(tmp_path)
+    settings = config(tmp_path)
+    for key in ("binding", "nvcc_gencode", "tvm_ffi_example"):
+        settings.pop(key)
+    settings.update(language="triton", agent=agent, triton_example="example.py",
+                    kernel_policy=AUTOTUNE_BANNED, prompt_tag="custom", disable_web=True)
+    (tmp_path / "hub.json").write_text(json.dumps({"custom": ["docs/base.md"]}))
+    (tmp_path / "example.py").write_text("def run(): pass")
+    registry = prepare(settings)
+    _registry_for_launch(settings)
+    run = "exp_000"
+    record = registry.get_run(run)
+    policy = record["artifact_provenance"]["kernel_policy"]
+    assert policy == {"id": AUTOTUNE_BANNED, "verifier_sha256": VERIFIER_SHA256}
+    policy["verifier_sha256"] = "stale"
+    registry.update_run(run, artifact_provenance=record["artifact_provenance"])
+    prepare(settings)
+    _registry_for_launch(settings)
+    assert registry.get_run(run)["artifact_provenance"]["kernel_policy"] == policy
+    assert "Do not use Triton autotuning" in registry.prompt_path(run).read_text()
+    token = (registry.root / "secrets" / f"{run}.token").read_text().strip()
+    client = FakeClient()
+    evaluator = Evaluator(registry=registry, profile_base_url="http://unused", client=client)
+    payload = dict(run_id=run, workload=record["manifest"], action_id="one",
+                   source="import triton\n@triton.autotune(configs=[], key=[])\ndef run(): pass")
+    with pytest.raises(ContractError, match="kernel_policy"):
+        evaluator.evaluate(dict(payload, kernel_policy="default"), token)
+    result = evaluator.evaluate(payload, token)
+    assert "AUTOTUNER_API" in result["feedback"] and result["returncode"] == 1
+    assert evaluator.evaluate(payload, token)["idempotent_replay"]
+    assert registry.canonical_turn_count(run) == 1
+    assert not client.calls
+    evaluator.evaluate(dict(payload, action_id="two", source="def run(): getattr(x, 'y')"), token)
+    assert not client.calls
+    result = evaluator.evaluate(dict(payload, action_id="three", source="def run(): pass"), token)
+    assert result["all_passed"] and client.calls == ["sanitize", "sanitize", "evaluate"]
+    turns = json.loads(registry.trajectory_path(run).read_text())["messages"][3::2]
+    assert [m["extra"]["verification"]["status"] for m in turns] == ["rejected", "unverifiable", "passed"]
+    assert turns[0]["extra"]["event"] == "kernel_policy_rejected"
+    assert turns[0]["extra"]["traces"] is None
+    assert all(m["extra"]["verification"]["verifier_sha256"] == VERIFIER_SHA256 for m in turns)
+    policy["id"] = "autotune-banned-v2"
+    registry.update_run(run, artifact_provenance=record["artifact_provenance"])
+    for check in (prepare, _registry_for_launch):
+        with pytest.raises(ValueError, match="kernel_policy"):
+            check(settings)
+    with pytest.raises(EvaluationInfrastructureError, match="kernel_policy"):
+        evaluator.evaluate(dict(payload, action_id="four"), token)
+    assert registry.canonical_turn_count(run) == 3
+
+
+def test_kernel_policy_is_explicit_and_triton_only(tmp_path):
+    settings = config(tmp_path)
+    with pytest.raises(ValueError, match="requires --language triton"):
+        prepare(dict(settings, kernel_policy=AUTOTUNE_BANNED))
+    with pytest.raises(ValueError, match="Unsupported kernel policy"):
+        prepare(dict(settings, kernel_policy="unknown"))
+    settings["runs"][0]["kernel_policy"] = AUTOTUNE_BANNED
+    with pytest.raises(ValueError, match="top level"):
+        prepare(settings)
+    registry = Registry(tmp_path)
+    manifest = python_manifest("triton")
+    token = registry.create_run(run_id="run", manifest=manifest, agent_prompt="task", token_budget=100,
+                                harness="codex", model="test", prompt_tag="triton-hopper-autotune-banned-v1")
+    client = FakeClient()
+    evaluator = Evaluator(registry=registry, profile_base_url="http://unused", client=client)
+    result = evaluator.evaluate(dict(run_id="run", workload=manifest, action_id="one",
+                                     source="import triton\n@triton.autotune(configs=[], key=[])\ndef run(): pass"), token)
+    assert result["all_passed"] and client.calls
+
+
 def test_prepare_token_budget_accounting(tmp_path):
     write_inputs(tmp_path)
     settings = config(tmp_path)
@@ -424,4 +498,47 @@ def test_reject_per_run_budget_overrides(tmp_path, key, value):
     settings = config(tmp_path)
     settings["runs"][1][key] = value
     with pytest.raises(ValueError, match=f"{key} is experiment-wide"):
+        prepare(settings)
+
+
+def test_agy_sandbox_shell_prepare(tmp_path):
+    from ptxbench_eval import launcher
+
+    write_inputs(tmp_path)
+    settings = dict(config(tmp_path), agent="agy", disable_web=True, agy_sandbox_shell=True)
+    registry = prepare(settings)
+    home = registry.root / "antigravity_home/exp_000/.gemini"
+    agent = (home / "config/agents/ptxbench-no-web/agent.md").read_text()
+    assert "commandExecutionPolicy: sandbox" in agent
+    assert "inheritMcp: true" in agent and "subagent: false" in agent
+    for tool in ("read_file", "write_file", "edit_file", "run_command"):
+        assert f"  - {tool}\n" in agent
+    for tool in ("grep_search", "list_dir", "multi_replace_file_content", "search_web"):
+        assert tool not in agent
+    options = json.loads((home / "antigravity-cli/settings.json").read_text())
+    assert options["enableTerminalSandbox"] is True
+    assert options["toolPermission"] == "proceed-in-sandbox"
+    assert options["agentMode"] == "accept-edits"
+    assert options["internetPolicy"] == "deny"
+    assert set(options["permissions"]["deny"]) == {"read_url(*)", "execute_url(*)", "download_url(*)"}
+    assert "mcp(ptxbench-eval/evaluate_kernel)" in options["permissions"]["allow"]
+    assert not any("command(" in rule for rule in options["permissions"]["allow"])
+    prompt = registry.prompt_path("exp_000").read_text()
+    assert "ls, find, and grep" in prompt and "evaluate_kernel" in prompt
+    assert "terminal, or command tools" not in prompt
+    command = launcher._agent_argv(settings, prompt)
+    assert command[:2] == ["ptxbench-agy-sandbox", "agy"]
+    assert "--sandbox" in command and "--dangerously-skip-permissions" not in command
+    assert "systempaths=unconfined" in launcher._agent_container_security_args(
+        "agy", disable_web=True, agy_sandbox_shell=True
+    )
+    assert launcher._agent_container_security_args("agy", disable_web=True) == []
+    assert "run_command" not in launcher._agy_no_web_agent_definition()
+
+
+@pytest.mark.parametrize("changes", [{"agy_sandbox_shell": "true"}, {"agent": "codex"}, {"disable_web": False}])
+def test_invalid_agy_shell_config(tmp_path, changes):
+    settings = dict(config(tmp_path), agent="agy", disable_web=True, agy_sandbox_shell=True)
+    settings.update(changes)
+    with pytest.raises(ValueError, match="agy_sandbox_shell"):
         prepare(settings)
