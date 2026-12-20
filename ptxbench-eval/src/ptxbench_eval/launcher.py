@@ -744,7 +744,7 @@ PyTorch may provide tensor views and the current stream, but must not compute th
 
 GPU architecture knowledge and a CuTeDSL integration example are in
 /workspace/knowledge_pack.md. The CuTeDSL
-{cutedsl_version or 'service-matched'} source is mounted read-only at /workspace/cutedsl.
+{cutedsl_version + ' ' if cutedsl_version else ''}source is mounted read-only at /workspace/cutedsl.
 Keep kernel.py self-contained: only that file is submitted. In the submitted
 kernel, import cutlass and cuda normally; those packages are installed in the
 profiling service. The local CuTeDSL snapshot is for source inspection only and
@@ -914,8 +914,6 @@ def prepare(config: dict[str, Any]) -> Registry:
             existing_provenance = existing.get("artifact_provenance") or {}
             if not _matches_kernel_policy(existing_provenance.get("kernel_policy"), kernel_policy):
                 raise ValueError(f"existing run {run_id} has a different kernel_policy")
-            if existing_provenance.get("cutedsl_source") != cutedsl_source:
-                raise ValueError(f"existing run {run_id} has different CuTeDSL source")
             expected_context_files = [
                 {
                     "path": relative,
@@ -1106,7 +1104,7 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
     accounting = config.get("token_budget_accounting", "default")
 
     validate_language_contract(config)
-    cutedsl_source = _cutedsl_source(config)
+    _cutedsl_source(config)
     example_key = _example_key(config["language"])
     example_sha256 = None
     if config["language"] in {"cutedsl", "triton"}:
@@ -1150,8 +1148,6 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
             raise ValueError(f"prepared run {run_id} has a different kernel_policy")
         if run_record.get("token_budget_accounting", "default") != accounting:
             raise ValueError(f"prepared run {run_id} has a different token_budget_accounting")
-        if (run_record.get("artifact_provenance") or {}).get("cutedsl_source") != cutedsl_source:
-            raise ValueError(f"prepared run {run_id} has different CuTeDSL source")
         if config["language"] in {"cutedsl", "triton"} and (
             (run_record.get("artifact_provenance") or {}).get(f"{example_key}_sha256") != example_sha256
         ):

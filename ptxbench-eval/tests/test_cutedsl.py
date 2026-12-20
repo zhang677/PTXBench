@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from ptxbench_eval.candidate_policy import AUTOTUNE_BANNED, VERIFIER_SHA256
-from ptxbench_eval.cutedsl import source_snapshot
 from ptxbench_eval.python_kernel import validation_error
 from ptxbench_eval.codex_runner import _ptxbench_mcp_server_config
 from ptxbench_eval.evaluator import EvaluationInfrastructureError, Evaluator
@@ -181,14 +180,7 @@ def python_manifest(language="cutedsl"):
 def snapshot(tmp_path):
     root = tmp_path / "source"
     (root / "cutlass/cute").mkdir(parents=True)
-    content = b"# service version source\n"
-    (root / "cutlass/cute/__init__.py").write_bytes(content)
-    manifest = {
-        "schema_version": 1, "version": "4.6.0",
-        "packages": {"nvidia-cutlass-dsl": "4.6.0"},
-        "files": {"cutlass/cute/__init__.py": hashlib.sha256(content).hexdigest()},
-    }
-    (root / "source_manifest.json").write_text(json.dumps(manifest))
+    (root / "cutlass/cute/__init__.py").write_text("# source\n")
     return root
 
 
@@ -213,26 +205,14 @@ def test_unsupported_language_rejected(language):
         validate_language_contract({"language": language})
 
 
-@pytest.mark.parametrize("corruption", ["changed", "missing", "extra", "symlink"])
-def test_source_snapshot_rejects_drift(tmp_path, corruption):
-    root = snapshot(tmp_path)
-    assert source_snapshot(root)["version"] == "4.6.0"
-    source = root / "cutlass/cute/__init__.py"
-    if corruption == "changed":
-        source.write_text("changed")
-    elif corruption == "missing":
-        source.unlink()
-    elif corruption == "extra":
-        (root / "extra.py").write_text("extra")
-    else:
-        (root / "link").symlink_to(source)
-    with pytest.raises(ValueError, match="CuTeDSL source"):
-        source_snapshot(root)
-
-
-def test_prepare_cutedsl_context_prompt_and_readonly_mount(tmp_path):
+@pytest.mark.parametrize("version", [None, "4.6.2"])
+def test_prepare_cutedsl_context_prompt_and_readonly_mount(tmp_path, version):
     write_inputs(tmp_path)
     root = snapshot(tmp_path)
+    if version:
+        (root / "cutlass/__init__.py").write_text(
+            f'__version__ = "{version}"\nraise RuntimeError("must not import")\n'
+        )
     settings = config(tmp_path)
     settings.update(language="cutedsl", cutedsl_source=str(root), agent="codex", disable_web=True,
                     task_view="multiturn", feedback_style="multiturn", cutedsl_example="example.py")
@@ -255,7 +235,11 @@ def test_prepare_cutedsl_context_prompt_and_readonly_mount(tmp_path):
     assert "tvm_ffi_example_sha256" not in provenance
     assert {p.name for p in workspace.iterdir()} == {"knowledge_pack.md", "cutedsl"}
     prompt = registry.prompt_path("exp_000").read_text()
-    assert "CuTeDSL" in prompt and "4.6.0" in prompt and "read-only" in prompt
+    assert "CuTeDSL" in prompt and "read-only" in prompt
+    assert provenance["cutedsl_source"]["version"] == version
+    if version:
+        assert version in prompt
+    assert not (root / "source_manifest.json").exists()
     assert "ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json" in prompt
     assert "kernel.cu" not in prompt and "TVM-FFI" not in prompt
     assert _cutedsl_mount_args(settings) == ["-v", f"{root}:/workspace/cutedsl:ro"]
@@ -268,8 +252,9 @@ def test_prepare_cutedsl_context_prompt_and_readonly_mount(tmp_path):
             check(settings)
     (tmp_path / "example.py").write_text(example)
     (root / "cutlass/cute/__init__.py").write_text("drift")
-    with pytest.raises(ValueError, match="hash mismatch"):
-        _registry_for_launch(settings)
+    (root / "source_manifest.json").write_text("ignored")
+    prepare(settings)
+    _registry_for_launch(settings)
 
 
 @pytest.mark.parametrize("example", [None, "", "missing.py"])
