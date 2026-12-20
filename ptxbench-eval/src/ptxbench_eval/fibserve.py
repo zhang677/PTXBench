@@ -27,7 +27,7 @@ class FibServeClient:
         self,
         base_url: str,
         *,
-        poll_interval: float = 5.0,
+        poll_interval: float = 1.0,
         session: requests.Session | None = None,
         request_permit: Callable[[], None] | None = None,
     ):
@@ -74,6 +74,7 @@ class FibServeClient:
             ) from exc
 
         deadline = time.monotonic() + timeout
+        retrying_poll = False
         while time.monotonic() < deadline:
             try:
                 self._check_request_permit(emit, endpoint=endpoint, task_id=task_id)
@@ -97,6 +98,17 @@ class FibServeClient:
             except FibServeError:
                 raise
             except (requests.RequestException, TypeError, ValueError) as exc:
+                # An idle connection can close between polls. Retry the same
+                # task GET once, through the permit check and original deadline.
+                if (
+                    not retrying_poll
+                    and isinstance(exc, requests.ConnectionError)
+                    and not isinstance(exc, (requests.Timeout, requests.exceptions.SSLError))
+                    and time.monotonic() < deadline
+                ):
+                    retrying_poll = True
+                    emit("profile_poll_retry", endpoint=endpoint, task_id=task_id, error=str(exc))
+                    continue
                 emit(
                     "profile_transport_error",
                     endpoint=endpoint,
@@ -109,6 +121,7 @@ class FibServeClient:
             status = body.get("status")
             if status in {"completed", "failed"}:
                 return body
+            retrying_poll = False
             time.sleep(self.poll_interval)
         raise FibServeError(
             f"timed out waiting for /{endpoint} task {task_id}",
