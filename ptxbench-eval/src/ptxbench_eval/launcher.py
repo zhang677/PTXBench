@@ -1492,9 +1492,9 @@ def _start_eval_exchange(
 
 
 def _uses_eval_exchange(config: dict[str, Any]) -> bool:
-    return _disable_web(config) or (
-        _agent_kind(config) in {"codex", "codex-persistent"} and _codex_use_mcp(config)
-    )
+    # Managed Codex shells can have a separate loopback even with web access.
+    # Both the CLI and MCP client can use the launcher-side gateway broker.
+    return _disable_web(config) or _agent_kind(config) in _CODEX_AGENTS
 
 
 def _evaluator_container_args(

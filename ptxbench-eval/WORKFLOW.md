@@ -44,6 +44,17 @@ rewritten; resolved configs and ownership/cleanup evidence go under
 
 ## Evaluation accounting and shutdown
 
+For both Codex runners, the CLI and MCP clients submit through a file exchange
+in the agent workspace. The launcher forwards each request to the gateway and
+returns its response. This works when the Codex sandbox has its own loopback
+interface. The `disable_web` setting still controls web access independently.
+
+With `disable_web: false`, both Codex runners use `on-request` with the
+`auto_review` reviewer for eligible approval requests, including network
+requests. Workspace restrictions still apply. With `disable_web: true`,
+the runners keep the `never` policy and disable network access and web search.
+Rebuild the Codex image to pick up runner changes.
+
 For every harness, the gateway reads the latest cumulative usage once when
 an evaluation starts. It never waits for another usage event. Before the first
 provider report, `cumulative_usage_at_kernel_request` is `null`. Multiple

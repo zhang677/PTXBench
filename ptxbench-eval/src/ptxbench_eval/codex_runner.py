@@ -65,7 +65,7 @@ def _thread_start_params(
     params: dict[str, Any] = {
         "model": model,
         "cwd": "/workspace",
-        "approvalPolicy": "never",
+        "approvalPolicy": "never" if disable_web else "on-request",
         "sandbox": "workspace-write",
         "serviceName": "ptxbench-eval",
         # Codex goals require a non-ephemeral App Server thread. CODEX_HOME is
@@ -74,6 +74,9 @@ def _thread_start_params(
         "ephemeral": not persistent_goal,
         "config": config,
     }
+    if not disable_web:
+        # The headless runner cannot answer interactive network approvals.
+        params["approvalsReviewer"] = "auto_review"
     if service_tier is not None:
         params["serviceTier"] = service_tier
     return params

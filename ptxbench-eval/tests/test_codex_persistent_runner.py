@@ -8,7 +8,22 @@ import sys
 import pytest
 
 from ptxbench_eval import codex_persistent_runner as runner
+from ptxbench_eval import codex_runner
 from ptxbench_eval import launcher
+
+
+@pytest.mark.parametrize("disable_web", [True, False])
+def test_codex_thread_approval_settings(disable_web):
+    params = codex_runner._thread_start_params(model="test", disable_web=disable_web)
+    assert params["sandbox"] == "workspace-write"
+    assert params["config"]["sandbox_workspace_write"]["network_access"] is not disable_web
+    if disable_web:
+        assert params["approvalPolicy"] == "never"
+        assert "approvalsReviewer" not in params
+        assert params["config"]["web_search"] == "disabled"
+    else:
+        assert params["approvalPolicy"] == "on-request"
+        assert params["approvalsReviewer"] == "auto_review"
 
 
 @pytest.mark.parametrize('settings', [
@@ -143,6 +158,10 @@ def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path):
     requests = [json.loads(line) for line in (state / 'requests.jsonl').read_text().splitlines()]
     assert [r['method'] for r in requests].count('thread/start') == 1
     assert [r['method'] for r in requests].count('thread/resume') == 1
+    for request in requests:
+        if request['method'] in ('thread/start', 'thread/resume'):
+            assert request['params']['approvalPolicy'] == 'on-request'
+            assert request['params']['approvalsReviewer'] == 'auto_review'
     turns = [r for r in requests if r['method'] == 'turn/start']
     assert turns[0]['params']['input'][0]['text'] == 'original task'
     assert turns[1]['params']['input'][0]['text'] == runner.CONTINUE_PROMPT

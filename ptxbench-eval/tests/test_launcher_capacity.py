@@ -121,10 +121,11 @@ def batch(tmp_path, monkeypatch):
     )
 
     def add(run_id, **kwargs):
-        registry.create_run(
+        token = registry.create_run(
             run_id=run_id, manifest=manifest, agent_prompt="task", token_budget=1000,
             harness="codex", model="test-model", prompt_tag="test",
         )
+        (registry.root / "secrets" / f"{run_id}.token").write_text(token)
         registry.prompt_path(run_id).write_text("task")
         workspace = registry.root / "workspaces" / run_id
         workspace.mkdir()
@@ -163,6 +164,20 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher.subprocess, "Popen", popen)
     monkeypatch.setattr(launcher.subprocess, "run", stop)
     return state
+
+
+@pytest.mark.parametrize("agent", ["codex", "codex-persistent"])
+def test_web_enabled_codex_cli_uses_exchange(batch, agent):
+    config = dict(batch.config, agent=agent, language="cutedsl", disable_web=False, codex_use_mcp=False)
+    args = launcher._evaluator_container_args(config, "diag", batch.registry.root / "secret.env")
+    assert "PTXBENCH_EVAL_EXCHANGE_DIR=/workspace/.ptxbench-eval-exchange" in args
+    assert "PTXBENCH_RUN_ID=diag" in args
+    assert "PTXBENCH_KERNEL_LANGUAGE=cutedsl" in args
+    assert "--env-file" not in args
+    assert not any(arg.startswith("PTXBENCH_GATEWAY_URL=") for arg in args)
+    command = launcher._agent_argv(config, "test")
+    assert "--disable-web" not in command
+    assert "--evaluation-via-mcp" not in command
 
 
 @pytest.mark.parametrize("late", [False, True])
