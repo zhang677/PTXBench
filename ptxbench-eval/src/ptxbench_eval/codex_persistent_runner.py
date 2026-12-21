@@ -307,10 +307,13 @@ def wait_for_capacity(config, *, probe=probe_model, heartbeat=lambda: None,
                               "next_probe_at": time.time() + pause, "gpu_policy": settings.gpu_policy})
         print(f'Model at capacity; next probe in {pause:.0f}s (GPU policy: {settings.gpu_policy})', flush=True)
         until = monotonic() + pause
-        while monotonic() < until:
+        while True:
             heartbeat()
-            sleep(min(1, until - monotonic()))
-        heartbeat()
+            # A remote health check can finish after the scheduled probe time.
+            time_left = until - monotonic()
+            if time_left <= 0:
+                break
+            sleep(min(1, time_left))
         attempt += 1
         try:
             available = probe(config)

@@ -103,6 +103,32 @@ def test_wait_backoff_and_retry_after(tmp_path, monkeypatch):
     assert json.loads((tmp_path / 'capacity.json').read_text())['status'] == 'available'
 
 
+def test_heartbeat_crossing_probe_time(tmp_path, monkeypatch):
+    now = 0.0
+    probes = []
+    monkeypatch.setattr(runner.random, 'uniform', lambda *args: 1)
+
+    def heartbeat():
+        nonlocal now
+        now += 0.25
+
+    def sleep(seconds):
+        nonlocal now
+        assert 0 < seconds <= 1
+        now += seconds
+
+    def probe(config):
+        probes.append(now)
+        return True
+
+    config = {'agent': 'claude-persistent', 'experiment_root': str(tmp_path),
+              'codex_persistent': {'initial_delay_seconds': 1.375}}
+    runner.wait_for_capacity(config, probe=probe, heartbeat=heartbeat,
+                             sleep=sleep, monotonic=lambda: now)
+    assert probes == [1.5]
+    assert json.loads((tmp_path / 'capacity.json').read_text())['status'] == 'available'
+
+
 def test_wait_deadline_keeps_checkpoint(tmp_path):
     with pytest.raises(TimeoutError):
         runner.wait_for_capacity({'agent': 'codex-persistent', 'experiment_root': str(tmp_path),
