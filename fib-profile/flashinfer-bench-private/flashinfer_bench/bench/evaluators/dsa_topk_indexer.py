@@ -263,6 +263,7 @@ class DsaTopkIndexerEvaluator(DefaultEvaluator):
             return DeviceBaseline(
                 handle=handle,
                 definition=definition,
+                workload_uuid=workload.uuid,
                 device=device,
                 inputs=inputs,
                 outputs=outputs,
@@ -300,6 +301,7 @@ class DsaTopkIndexerEvaluator(DefaultEvaluator):
         return DeviceBaseline(
             handle=handle,
             definition=definition,
+            workload_uuid=workload.uuid,
             device=device,
             inputs=inputs,
             outputs=outputs,

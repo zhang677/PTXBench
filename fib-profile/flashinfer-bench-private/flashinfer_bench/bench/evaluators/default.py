@@ -72,6 +72,7 @@ class DefaultEvaluator(Evaluator):
             return DeviceBaseline(
                 handle=handle,
                 definition=definition,
+                workload_uuid=workload.uuid,
                 device=device,
                 inputs=inputs,
                 outputs=outputs,
@@ -105,6 +106,7 @@ class DefaultEvaluator(Evaluator):
         return DeviceBaseline(
             handle=handle,
             definition=definition,
+            workload_uuid=workload.uuid,
             device=device,
             inputs=inputs,
             outputs=outputs,

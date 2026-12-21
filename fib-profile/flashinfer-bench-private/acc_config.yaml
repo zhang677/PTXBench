@@ -1,41 +1,52 @@
 rtol: 1e-2
 atol: 1e-2
 
-definition_config:
+workload_config:
   # dk and dg cancel to near-zero elements; FP32 rounding-order differences (e.g. FMA32
   # vs MUL32+ADD32 in the reverse state, TF32 vs FP16 in the dh output-path dot) move a
   # few of them past atol/rtol. Correct kernels miss up to dk 1,694 / dg 29 per random
   # draw; 0.9998 allows dk 3,355 / dg 52. dk ~0.9986 kernels compute the dh dot more
   # precisely than the reference's TF32 and still fail.
   gdn_bwd_qk8_v16_d128_k_last:
-    per_output_required_matched_ratio:
-      dk: 0.9998
-      dg: 0.9998
+    42bead90-d0a9-5d61-9298-039d4332434f:  # gdn-bwd
+      per_output_required_matched_ratio:
+        dk: 0.9998
+        dg: 0.9998
+
   # final_state-only misses from reordered BF16 rounding of the recurrence: 2-59 of
   # 9,437,184 elements (one BF16 ulp, near-zero reference). 0.99999 allows 94 and
   # still rejects a buggy final_state at 0.999947. output stays at 1.0.
   kda_prefill_h96_d128_k_last:
-    per_output_required_matched_ratio:
-      final_state: 0.99999
+    98795012-0be6-57e8-9859-2a68491df00b:  # kda-prefill, stored inputs
+      per_output_required_matched_ratio:
+        final_state: 0.99999
+    0951c7c9-9300-51fc-890a-57ea59697703:  # kda-prefill-v2, randomized inputs
+      per_output_required_matched_ratio:
+        final_state: 0.99999
+
+  gdn_prefill_direct_gates_h96_d128_k_last:
+    2ed2bf38-1d1f-5766-a957-fa803024242f:  # gdn-prefill-v2
+      per_output_required_matched_ratio:
+        new_state: 0.99999
+
+  gdn_bwd_h96_d128_k_last:
+    be87b4bc-8e7e-5b78-a246-7f0058bc2c58:  # gdn-bwd-v2
+      per_output_required_matched_ratio:
+        dk: 0.999
+        db: 0.999
+        dg: 0.995
+
   # Heavy-tailed inputs (|Q|,|K|,|V| up to 440, L up to 10,614) put elements with
   # true value ~1 under bf16 dS/P rounding noise from |K|~400 terms. cuDNN itself
   # misses the fp64 truth on dQ 23,963 / dK 12,947 / dV 19,289 of 75,497,472.
   # Kernels as accurate as cuDNN miss it on up to dQ 46,441 / dK 30,909 /
   # dV 20,847; 0.999 allows 75,497 and rejects a dQ-aliasing bug at 0.068.
   mha_bwd_d96:
-    per_output_required_matched_ratio:
-      dQ: 0.999
-      dK: 0.999
-      dV: 0.999
-  # Random inputs 
-  gdn_prefill_direct_gates_h96_d128_k_last:
-    per_output_required_matched_ratio:
-      new_state: 0.99999
-  gdn_bwd_h96_d128_k_last:
-    per_output_required_matched_ratio:
-      dk: 0.999
-      db: 0.999
-      dg: 0.995
+    082481a9-4a67-5c62-8093-560bb80e4c24:
+      per_output_required_matched_ratio:
+        dQ: 0.999
+        dK: 0.999
+        dV: 0.999
 
 # Fraction of total HBM for observed occupancy plus the next task reservation.
 # Serve checks every task and verifies process/memory cleanup before replacement.

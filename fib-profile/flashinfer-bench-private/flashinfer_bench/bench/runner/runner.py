@@ -28,6 +28,7 @@ class BaselineHandle(str):
 class DeviceBaseline:
     handle: BaselineHandle
     definition: Definition
+    workload_uuid: str
     device: str
     inputs: List[List[Any]]
     outputs: List[List[torch.Tensor]]

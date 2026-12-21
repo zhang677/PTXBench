@@ -46,7 +46,7 @@ class SubprocessWorker:
         trace_set_root: Optional[Path] = None,
     ) -> BaselineHandle:
         evaluator_cls = resolve_evaluator(definition)
-        eval_cfg = cfg.resolve_eval_config(definition)
+        eval_cfg = cfg.resolve_eval_config(definition, workload_uuid=workload.uuid)
         baseline = evaluator_cls.build_baseline(
             definition=definition,
             workload=workload,
@@ -136,6 +136,7 @@ class SubprocessWorker:
                     parent_conn.send(
                         {
                             "ok": True,
+                            "workload_uuid": bl.workload_uuid,
                             "inputs": bl.inputs,
                             "ref_outputs": bl.outputs,
                             "ref_mean_latency_ms": bl.mean_latency_ms,
@@ -255,7 +256,7 @@ def _solution_worker_main(
         ]
 
         evaluator_cls = resolve_evaluator(definition)
-        eval_cfg = cfg.resolve_eval_config(definition)
+        eval_cfg = cfg.resolve_eval_config(definition, workload_uuid=loan["workload_uuid"])
         evaluation = evaluator_cls.evaluate(
             definition=definition,
             sol_runnable=runnable_sol,

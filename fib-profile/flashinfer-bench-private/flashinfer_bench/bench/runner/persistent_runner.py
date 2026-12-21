@@ -795,6 +795,7 @@ def _persistent_worker_main(conn: mp.connection.Connection, device: str) -> None
                         cfg = msg["config"]
                         eval_cfg = cfg.resolve_eval_config(
                             definition,
+                            workload_uuid=msg["workload"].uuid,
                             profile_baseline=msg["profile_baseline"],
                             run_baseline=msg["run_baseline"],
                         )
@@ -865,7 +866,9 @@ def _persistent_worker_main(conn: mp.connection.Connection, device: str) -> None
                         ]
 
                         evaluator_cls = resolve_evaluator(definition)
-                        eval_cfg = cfg.resolve_eval_config(definition)
+                        eval_cfg = cfg.resolve_eval_config(
+                            definition, workload_uuid=baseline.workload_uuid
+                        )
                         evaluation = evaluator_cls.evaluate(
                             definition=definition,
                             sol_runnable=runnable_sol,

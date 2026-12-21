@@ -693,7 +693,10 @@ class _GPUWorkerThread(threading.Thread):
         if key in self._baseline_cache:
             effective = cfg if cfg is not None else self._config
             resolved = effective.resolve_eval_config(
-                definition, profile_baseline=profile_baseline, run_baseline=run_baseline
+                definition,
+                workload_uuid=workload.uuid,
+                profile_baseline=profile_baseline,
+                run_baseline=run_baseline,
             )
             reserve = estimate_eval_reserve_bytes(definition, workload, resolved.num_trials)
             restarted = self._ensure_memory(reserve, "cached-baseline evaluation")
@@ -722,7 +725,10 @@ class _GPUWorkerThread(threading.Thread):
         """Build and return a baseline without reading or populating the cache."""
         eff_cfg = cfg if cfg is not None else self._config
         resolved = eff_cfg.resolve_eval_config(
-            definition, profile_baseline=profile_baseline, run_baseline=run_baseline
+            definition,
+            workload_uuid=workload.uuid,
+            profile_baseline=profile_baseline,
+            run_baseline=run_baseline,
         )
         estimated_bytes = estimate_baseline_bytes(definition, workload, resolved.num_trials)
         eval_reserve_bytes = estimate_eval_reserve_bytes(definition, workload, resolved.num_trials)
@@ -782,7 +788,7 @@ class _GPUWorkerThread(threading.Thread):
         return True
 
     def _admit_external_task(self, definition: Definition, workload: Workload) -> None:
-        resolved = self._config.resolve_eval_config(definition)
+        resolved = self._config.resolve_eval_config(definition, workload_uuid=workload.uuid)
         reserve = estimate_eval_reserve_bytes(definition, workload, resolved.num_trials)
         self._ensure_memory(reserve, "external GPU tool")
 

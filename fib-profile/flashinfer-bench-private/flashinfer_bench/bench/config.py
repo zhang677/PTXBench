@@ -108,6 +108,9 @@ class BenchmarkConfig(BaseModel):
     definition_config: Dict[str, EvalConfig] = Field(default_factory=dict)
     """Per-definition eval overrides keyed by `definition.name`."""
 
+    workload_config: Dict[str, Dict[str, EvalConfig]] = Field(default_factory=dict)
+    """Workload overrides keyed first by definition name, then by workload UUID."""
+
     @model_validator(mode="after")
     def _validate_fields(self) -> BenchmarkConfig:
         if self.log_dir is not None:
@@ -138,10 +141,11 @@ class BenchmarkConfig(BaseModel):
         self,
         definition: Any,
         *,
+        workload_uuid: Optional[str] = None,
         profile_baseline: Optional[bool] = None,
         run_baseline: Optional[bool] = None,
     ) -> ResolvedEvalConfig:
-        """Merge: per-def defaults -> op_type_config -> definition_config.
+        """Merge defaults, op type, definition and matching workload overrides in order.
 
         Optional ``profile_baseline`` / ``run_baseline`` overrides take precedence over
         the global config; ``None`` means "use the global config value". When
@@ -167,6 +171,9 @@ class BenchmarkConfig(BaseModel):
             self.op_type_config.get(definition.op_type),
             self.definition_config.get(definition.name),
         ]
+
+        if workload_uuid is not None:
+            layers.append(self.workload_config.get(definition.name, {}).get(workload_uuid))
 
         for layer in layers:
             if layer is None:
