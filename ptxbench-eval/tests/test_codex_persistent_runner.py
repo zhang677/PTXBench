@@ -17,13 +17,26 @@ def test_codex_thread_approval_settings(disable_web):
     params = codex_runner._thread_start_params(model="test", disable_web=disable_web)
     assert params["sandbox"] == "workspace-write"
     assert params["config"]["sandbox_workspace_write"]["network_access"] is not disable_web
-    if disable_web:
-        assert params["approvalPolicy"] == "never"
-        assert "approvalsReviewer" not in params
-        assert params["config"]["web_search"] == "disabled"
-    else:
-        assert params["approvalPolicy"] == "on-request"
-        assert params["approvalsReviewer"] == "auto_review"
+    assert params["approvalPolicy"] == "on-request"
+    assert params["approvalsReviewer"] == "auto_review"
+    config = params["config"]
+    assert config["web_search"] == ("disabled" if disable_web else "live")
+    assert config["agents"] == {"enabled": False}
+    assert config["mcp_servers"] == {}
+    assert config["skills"] == {"bundled": {"enabled": False}, "include_instructions": False}
+    assert config["features"]["skip_host_skill_discovery"]
+    for name in ("apps", "plugins", "image_generation", "in_app_local_automation", "memories",
+                 "external_agent_memory_import", "skill_mcp_dependency_install",
+                 "default_mode_request_user_input", "send_message_to_user_async"):
+        assert config["features"][name] is False
+
+
+def test_headless_codex_rejects_interactive_requests(monkeypatch):
+    client = codex_runner.AppServerClient.__new__(codex_runner.AppServerClient)
+    replies = []
+    monkeypatch.setattr(client, "_send", replies.append)
+    client._handle({"method": "item/tool/requestUserInput", "id": 1, "params": {}})
+    assert replies[0]["id"] == 1 and replies[0]["error"]["code"] == -32601
 
 
 @pytest.mark.parametrize('settings', [
@@ -134,7 +147,8 @@ for line in sys.stdin:
 '''
 
 
-def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path):
+@pytest.mark.parametrize("disable_web", [True, False])
+def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path, disable_web):
     binary = tmp_path / 'codex'
     binary.write_text(FAKE_CODEX.replace('#!/usr/bin/env python3', '#!' + sys.executable))
     binary.chmod(0o755)
@@ -144,9 +158,15 @@ def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path):
     auth = json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'test-only'}})
     command = [sys.executable, '-m', 'ptxbench_eval.codex_persistent_runner',
                '--model', 'unchanged-model', '--prompt', 'original task', '--print-timeout', '10s']
+    if disable_web:
+        command.append("--disable-web")
     first = subprocess.run(command, input=auth, capture_output=True, text=True, env=env, timeout=15)
     assert first.returncode == 75, first.stdout + first.stderr
     checkpoint = json.loads((tmp_path / 'durable/session.json').read_text())
+    assert 'evaluation_via_mcp' not in checkpoint['identity']
+    # Older CLI checkpoints must remain resumable.
+    checkpoint['identity']['evaluation_via_mcp'] = False
+    (tmp_path / 'durable/session.json').write_text(json.dumps(checkpoint))
     assert checkpoint['thread_id'] == 'saved-thread'
     assert checkpoint['usage']['total_tokens'] == 10
     assert checkpoint['status'] == 'waiting_for_capacity'
@@ -162,6 +182,11 @@ def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path):
         if request['method'] in ('thread/start', 'thread/resume'):
             assert request['params']['approvalPolicy'] == 'on-request'
             assert request['params']['approvalsReviewer'] == 'auto_review'
+            config = request['params']['config']
+            assert config['mcp_servers'] == {}
+            assert config['agents']['enabled'] is False and config['features']['apps'] is False
+            assert config['web_search'] == ('disabled' if disable_web else 'live')
+            assert config['sandbox_workspace_write']['network_access'] is not disable_web
     turns = [r for r in requests if r['method'] == 'turn/start']
     assert turns[0]['params']['input'][0]['text'] == 'original task'
     assert turns[1]['params']['input'][0]['text'] == runner.CONTINUE_PROMPT
@@ -175,13 +200,24 @@ def test_real_runner_process_resumes_saved_thread_after_capacity(tmp_path):
 
 def test_agent_routing_and_runtime_mounts():
     config = {'agent': 'codex-persistent', 'model': 'model', 'serviceTier': 'priority',
-              'codex_use_mcp': True, 'effort': 'xhigh'}
+              'effort': 'xhigh'}
     argv = launcher._agent_argv(config, 'task')
     assert argv[0] == 'ptxbench-codex-persistent'
-    assert '--evaluation-via-mcp' in argv
     assert argv[argv.index('--service-tier') + 1] == 'priority'
     assert launcher._agent_container_tmpfs_args('codex-persistent')
     assert launcher._agent_container_tmpfs_args('codex')
+
+
+def test_retired_evaluator_option_only_accepts_legacy_cli_runs():
+    config = {"agent": "codex-persistent", "model": "model"}
+    old = {**config, "codex_use_mcp": False}
+    assert launcher.same_experiment_config(old, config)
+    assert not launcher.same_experiment_config(old, {**config, "model": "other"})
+    assert launcher._agent_argv(old, "task") == launcher._agent_argv(config, "task")
+    old["codex_use_mcp"] = True
+    assert not launcher.same_experiment_config(old, config)
+    with pytest.raises(ValueError, match="was removed"):
+        launcher._agent_argv(old, "task")
 
 
 def test_config_identity_allows_only_lease_endpoints():

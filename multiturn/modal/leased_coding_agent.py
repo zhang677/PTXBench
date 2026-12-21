@@ -35,7 +35,8 @@ def execute(config, backend):
     if root.exists():
         if not persistent or not (root / 'source_config.json').is_file():
             raise ValueError('existing experiment is not a resumable persistent run')
-        if json.loads((root / 'source_config.json').read_text()) != original:
+        saved = json.loads((root / 'source_config.json').read_text())
+        if not launcher.same_experiment_config(saved, original):
             raise ValueError('resume config differs from the saved source config')
     else:
         root.mkdir(parents=True)

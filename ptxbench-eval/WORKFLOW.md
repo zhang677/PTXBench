@@ -42,18 +42,32 @@ and host-key files are obtained from the assignment. The input JSON is never
 rewritten; resolved configs and ownership/cleanup evidence go under
 `experiment_root/attempts/`.
 
-## Evaluation accounting and shutdown
+## Coding agent tools
 
-For both Codex runners, the CLI and MCP clients submit through a file exchange
-in the agent workspace. The launcher forwards each request to the gateway and
+Codex and Claude submit evaluations through a file exchange in the agent
+workspace. The launcher forwards each request to the gateway and
 returns its response. This works when the Codex sandbox has its own loopback
 interface. The `disable_web` setting still controls web access independently.
 
-With `disable_web: false`, both Codex runners use `on-request` with the
-`auto_review` reviewer for eligible approval requests, including network
-requests. Workspace restrictions still apply. With `disable_web: true`,
-the runners keep the `never` policy and disable network access and web search.
-Rebuild the Codex image to pick up runner changes.
+Both modes use Codex `on-request` with `auto_review` and Claude Code `auto`.
+With `disable_web: true`, Codex disables web search and sandbox network access.
+Claude also denies `WebSearch` and `WebFetch` and requires a network-disabled
+Bash sandbox. With `disable_web: false`, Codex requests live search and enables
+sandbox networking. Claude keeps its native web tools and network access.
+
+Both runners exclude subagents, external integrations, skills, scheduled
+tasks and cross-session memory. Codex disables image generation. Some models
+still advertise interactive tools, but the headless runner rejects requests
+for user input. Codex and Claude use the CLI for every submission.
+
+When upgrading a CLI, review `DISABLED_FEATURES` and `_thread_start_params` in
+`codex_runner.py` and `DISALLOWED_TOOLS` and `WEB_TOOLS` in
+`claude_persistent_runner.py`. Check Codex rollout `additional_tools` and
+`world_state` records and Claude's `system/init` tools on start and resume in
+both modes. Verify that only web access changes. Rebuild the agent images
+and use fresh experiment roots after changing the policy.
+
+## Evaluation accounting and shutdown
 
 For every harness, the gateway reads the latest cumulative usage once when
 an evaluation starts. It never waits for another usage event. Before the first
@@ -225,7 +239,7 @@ order. Submit it with:
 ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json
 ```
 
-The fixed MCP evaluator selects the same Python file automatically. The
+Antigravity’s no-web MCP evaluator selects the same Python file. The
 gateway checks Python syntax without executing it, then submits
 `language: "python"`, `kernel.py::run`, and the CuTeDSL dependencies to the
 profiling service for JIT compilation, sanitization, and benchmarking.
@@ -245,7 +259,7 @@ The agent writes a self-contained `/workspace/kernel.py` with a Python
 outputs in definition order, and launches `@triton.jit` kernels to fill those
 outputs. PyTorch may provide tensor views, but must not compute the result.
 Use the same `ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json`
-command as CuTeDSL; the MCP evaluator also selects `kernel.py` automatically.
+command as CuTeDSL; Antigravity’s no-web MCP evaluator also selects `kernel.py` automatically.
 
 The gateway checks Python syntax without importing the submission and sends
 `language: "triton"`, `kernel.py::run`, and the `triton` dependency to the

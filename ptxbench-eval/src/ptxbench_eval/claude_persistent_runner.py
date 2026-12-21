@@ -40,9 +40,14 @@ CONTINUE_PROMPT = (
     "remaining evaluation/token budgets; do not repeat completed evaluations."
 )
 PROBE_PROMPT = "Reply with OK only. Do not use tools."
-# Comparable to Codex's shell + file editing; no subagents, web, MCP, or schedulers.
-TOOLS = "Bash,Read,Edit,Write,Glob,Grep,TodoWrite"
-DISALLOWED_TOOLS = ("Agent", "Task", "WebFetch", "WebSearch")
+# Review on Claude Code upgrades (tested with 2.1.352). Keep native tools by
+# default. Workflow can spawn agents independently of Agent and its Task alias.
+DISALLOWED_TOOLS = (
+    "Agent", "Task", "Workflow", "ListAgents", "SendMessage",
+    "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+    "Skill", "AskUserQuestion",
+)
+WEB_TOOLS = ("WebFetch", "WebSearch")
 # Variables that would replace the subscription login with API billing or
 # another endpoint. Removed from the child environment unconditionally.
 FORBIDDEN_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
@@ -297,35 +302,44 @@ class StreamTranslator:
                 "retryAfterSeconds": retry_after}
 
 
+def denied_tools(*, disable_web: bool) -> tuple[str, ...]:
+    return DISALLOWED_TOOLS + (WEB_TOOLS if disable_web else ())
+
+
 def claude_command(*, prompt: str, model: str, effort: str | None, settings: Path,
-                   session_id: str, resume: bool, probe: bool) -> list[str]:
+                   session_id: str, resume: bool, probe: bool, disable_web: bool,
+                   goal: bool = False) -> list[str]:
     command = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json",
                "--verbose", "--settings", str(settings), "--strict-mcp-config",
-               "--permission-mode", "dontAsk", "--disallowedTools", *DISALLOWED_TOOLS]
+               "--setting-sources", "", "--permission-mode", "dontAsk" if probe else "auto"]
+    # Claude also treats the built-in /goal as a slash command. The Skill tool
+    # and bundled skills stay disabled in goal sessions.
+    if not goal:
+        command.append("--disable-slash-commands")
     if probe:
         command += ["--tools", "", "--max-turns", "1", "--no-session-persistence"]
     else:
-        command += ["--tools", TOOLS]
+        command += ["--disallowedTools", *denied_tools(disable_web=disable_web), "--tools", "default"]
         command += ["--resume", session_id] if resume else ["--session-id", session_id]
     if effort:
         command += ["--effort", effort]
     return command
 
 
-def settings_payload(*, disable_web: bool) -> dict[str, Any]:
-    # Like Codex's workspace-write sandbox: /workspace (cwd) and /tmp are writable.
-    allow = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "TodoWrite", "Edit(//tmp/**)"]
+def settings_payload(*, disable_web: bool, probe: bool = False) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "permissions": {"allow": allow, "deny": [f"{t}" for t in DISALLOWED_TOOLS],
-                        "defaultMode": "dontAsk"},
+        "permissions": {"defaultMode": "dontAsk" if probe else "auto",
+                        "deny": list(denied_tools(disable_web=disable_web))},
+        "disableWorkflows": True,
         "includeCoAuthoredBy": False,
         "autoMemoryEnabled": False,
         "cleanupPeriodDays": 3650,
     }
-    if disable_web:
-        # Bash runs in Claude Code's bubblewrap sandbox with no network; the
-        # evaluator is reached through the file exchange under /workspace.
-        payload["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
+    if disable_web and not probe:
+        # Keep the evaluator reachable through the workspace file exchange.
+        # Refuse an unsandboxed fallback if bubblewrap is unavailable.
+        payload["sandbox"] = {"enabled": True, "failIfUnavailable": True,
+                              "autoAllowBashIfSandboxed": False,
                               "allowUnsandboxedCommands": False,
                               "filesystem": {"allowWrite": ["/tmp"]},
                               "network": {"allowedDomains": []}}
@@ -391,11 +405,11 @@ def probe(args, token: str) -> int:
     with tempfile.TemporaryDirectory(prefix="ptxbench-claude-probe-") as temporary:
         directory = Path(temporary)
         settings = directory / "settings.json"
-        save_json(settings, settings_payload(disable_web=False))
+        save_json(settings, settings_payload(disable_web=True, probe=True))
         translator = StreamTranslator()
         runner = Runner(args, token)
         command = claude_command(prompt=PROBE_PROMPT, model=args.model, effort=args.effort,
-                                 settings=settings, session_id="", resume=False, probe=True)
+                                 settings=settings, session_id="", resume=False, probe=True, disable_web=True)
         returncode = runner.run_claude(command, child_environment(token, directory / "config"),
                                        translator, lambda: None)
         if translator.capacity_error():
@@ -415,7 +429,7 @@ def run_session(args, token: str) -> int:
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     identity = dict(prompt_sha256=hashlib.sha256(args.prompt.encode()).hexdigest(),
                     model=args.model, effort=args.effort, disable_web=args.disable_web, goal=args.goal,
-                    tools=TOOLS, disallowed_tools=list(DISALLOWED_TOOLS))
+                    tools="default", disallowed_tools=list(denied_tools(disable_web=args.disable_web)))
     if state and state.get("identity") != identity:
         raise ClaudeRunnerError("saved Claude session does not match this run")
     session_id = state.get("session_id") or str(uuid.uuid4())
@@ -452,7 +466,7 @@ def run_session(args, token: str) -> int:
     first_prompt = f"/goal {args.prompt}" if args.goal else args.prompt
     command = claude_command(prompt=CONTINUE_PROMPT if resume else first_prompt, model=args.model,
                              effort=args.effort, settings=settings, session_id=session_id,
-                             resume=resume, probe=False)
+                             resume=resume, probe=False, disable_web=args.disable_web, goal=args.goal)
     # Marked before launch: once claude starts, the session file may exist.
     checkpoint(submitted=True)
     try:

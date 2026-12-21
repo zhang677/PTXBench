@@ -5,7 +5,7 @@ the submitting response or include later polling while a request waits in the qu
 
   * a response is the rollout items up to its `token_count` event (cumulative `total_token_usage`);
   * match actual command starts in harness_events to the enclosing response. This covers dynamic commands
-    and JavaScript helpers. Keep MCP calls and fall back to literal commands for older logs;
+    and JavaScript helpers. Fall back to literal commands for older logs;
   * match submissions to evaluations in order, without carrying a prior submission into another evaluation.
 
 Claude Code (agent=claude-persistent) has the same gap: its stream reports a message's usage when the message
@@ -77,10 +77,6 @@ def _commands(payload: dict[str, Any]) -> list[str]:
 
 def submits_kernel(payload: dict[str, Any]) -> bool:
     """Whether one rollout tool call submits a kernel for evaluation."""
-    if payload.get("type") in {"function_call", "custom_tool_call"} and str(
-        payload.get("name") or ""
-    ).endswith("evaluate_kernel"):
-        return True
     return any(EVAL_COMMAND.search(command) for command in _commands(payload))
 
 
@@ -98,24 +94,21 @@ def responses(rollout: Path) -> list[dict[str, Any]]:
     """Responses that made tool calls: when the first submitting call began, and the cumulative usage after them."""
     out: list[dict[str, Any]] = []
     calls: list[tuple[float, bool]] = []
-    mcp = False
     with rollout.open() as stream:
         for line in stream:
             item = json.loads(line)
             payload = item.get("payload") or {}
             if item.get("type") == "response_item" and payload.get("type") in {"custom_tool_call", "function_call"}:
                 calls.append((_timestamp(item["timestamp"]), submits_kernel(payload)))
-                mcp |= str(payload.get("name") or "").endswith("evaluate_kernel")
             elif item.get("type") == "event_msg" and payload.get("type") == "token_count" and payload.get("info"):
                 if calls:
                     submitting = [at for at, submits in calls if submits]
                     out.append({"began_at": submitting[0] if submitting else calls[0][0],
-                                "first_call_at": calls[0][0], "mcp": mcp,
+                                "first_call_at": calls[0][0],
                                 "submits": bool(submitting),
                                 "usage": _usage(payload["info"]["total_token_usage"]),
                                 "rollout_timestamp": item["timestamp"]})
                 calls = []
-                mcp = False
     return out
 
 
@@ -154,7 +147,7 @@ def _executed_submissions(found: list[dict[str, Any]], starts: list[int]) -> lis
     """Only attribute a command to a unique response, deduplicating overlapping session snapshots."""
     if not starts:
         return [r for r in found if r["submits"]]
-    submissions = [r for r in found if r["mcp"]]
+    submissions = []
     windows = [(r["first_call_at"], _timestamp(r["rollout_timestamp"]), r) for r in found]
     for ms in starts:
         at = ms / 1000

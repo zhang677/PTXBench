@@ -8,7 +8,6 @@
   "codex_auth_file": "~/.codex/auth.json",
   "token_budget": 5000000,
   "max_turns": 9,
-  "codex_use_mcp": false,
   "disable_web": true,
   "add_goal_command": false,
   "feedback_style": "multiturn",

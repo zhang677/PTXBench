@@ -125,7 +125,7 @@ class PersistentClient(base.AppServerClient):
             message.get("method") in {"item/agentMessage/delta", "item/reasoning/textDelta",
                                       "item/reasoning/summaryTextDelta"}
             or (message.get("method") == "item/started" and (params.get("item") or {}).get("type")
-                in {"agentMessage", "reasoning", "commandExecution", "mcpToolCall"})
+                in {"agentMessage", "reasoning", "commandExecution"})
         ):
             self.reported_available = True
             base._emit({"event": "codex_model_available"})
@@ -139,24 +139,28 @@ class PersistentClient(base.AppServerClient):
             self.checkpoint()
 
     def run(self, *, prompt, model, effort=None, service_tier=None, disable_web=False,
-            goal=False, evaluation_via_mcp=False, probe=False):
+            goal=False, probe=False):
         identity = dict(prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                         model=model, effort=effort, service_tier=service_tier,
-                        disable_web=disable_web, goal=goal, evaluation_via_mcp=evaluation_via_mcp)
-        if self.state and self.state.get("identity") != identity:
+                        disable_web=disable_web, goal=goal)
+        # A previous CLI checkpoint can contain the obsolete false marker.
+        saved = self.state.get("identity") or {}
+        if saved.get("evaluation_via_mcp") is False:
+            saved = saved.copy()
+            del saved["evaluation_via_mcp"]
+        if self.state and saved != identity:
             raise base.CodexRunnerError("saved Codex session does not match this run")
         self.request("initialize", {"clientInfo": {
             "name": "ptxbench-eval", "title": "PTXBench persistent runner", "version": "0.1.0"}})
         self.notify("initialized")
         params = base._thread_start_params(model=model, disable_web=disable_web,
-            service_tier=service_tier, persistent_goal=True, effort=effort,
-            evaluation_via_mcp=evaluation_via_mcp)
+            service_tier=service_tier, persistent_goal=True, effort=effort)
         params["ephemeral"] = probe
         if probe:
             params["sandbox"] = "read-only"
             params["baseInstructions"] = "Reply with OK only. Do not use tools."
-            params["config"].update({"mcp_servers": {}, "web_search": "disabled",
-                "features": {"shell_tool": False},
+            params["config"]["features"]["shell_tool"] = False
+            params["config"].update({"web_search": "disabled",
                 "sandbox_workspace_write": {"network_access": False}})
         if self.thread_id:
             params.pop("ephemeral", None)
@@ -348,7 +352,6 @@ def main(argv=None):
     parser.add_argument("--effort")
     parser.add_argument("--service-tier")
     parser.add_argument("--disable-web", action="store_true")
-    parser.add_argument("--evaluation-via-mcp", action="store_true")
     parser.add_argument("--goal", action="store_true")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--print-timeout", default="24h")
@@ -378,8 +381,7 @@ def main(argv=None):
                                   None if args.probe else state_directory / "session.json")
         status = client.run(prompt="Reply with OK only. Do not use tools." if args.probe else args.prompt,
             model=args.model, effort=args.effort, service_tier=args.service_tier,
-            disable_web=args.disable_web or args.probe, goal=args.goal,
-            evaluation_via_mcp=args.evaluation_via_mcp, probe=args.probe)
+            disable_web=args.disable_web or args.probe, goal=args.goal, probe=args.probe)
         client.close()
         if state_directory:
             snapshot_home(state_directory, directory)

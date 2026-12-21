@@ -81,23 +81,75 @@ def test_child_environment_drops_api_billing(monkeypatch, tmp_path):
     assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
 
 
-def test_claude_command_disables_subagents_web_and_mcp(tmp_path):
-    command = runner.claude_command(prompt="p", model="claude-opus-5-5", effort="xhigh",
+def test_claude_preserves_goal_without_enabling_skill_tool(tmp_path):
+    command = runner.claude_command(prompt="/goal task", model="claude-opus-5-5", effort="xhigh",
                                     settings=tmp_path / "s.json", session_id="sid",
-                                    resume=False, probe=False)
-    disallowed = command[command.index("--disallowedTools") + 1:command.index("--disallowedTools") + 5]
-    assert {"Agent", "Task", "WebFetch", "WebSearch"} == set(disallowed)
-    assert "Agent" not in command[command.index("--tools") + 1].split(",")
-    assert "--strict-mcp-config" in command and command[command.index("--session-id") + 1] == "sid"
+                                    resume=False, probe=False, disable_web=True, goal=True)
+    assert "--disable-slash-commands" not in command
+    assert "Skill" in command
     assert command[command.index("--effort") + 1] == "xhigh"
-    assert "--dangerously-skip-permissions" not in command
-    resumed = runner.claude_command(prompt="c", model="m", effort=None, settings=tmp_path / "s.json",
-                                    session_id="sid", resume=True, probe=False)
-    assert resumed[resumed.index("--resume") + 1] == "sid" and "--session-id" not in resumed
-    sandbox = runner.settings_payload(disable_web=True)["sandbox"]
-    assert sandbox["enabled"] and not sandbox["allowUnsandboxedCommands"]
-    assert sandbox["network"]["allowedDomains"] == []
-    assert "sandbox" not in runner.settings_payload(disable_web=False)
+
+
+@pytest.mark.parametrize("disable_web", [False, True])
+def test_session_tool_permissions_on_start_and_resume(monkeypatch, tmp_path, disable_web):
+    monkeypatch.setenv("PTXBENCH_CLAUDE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "read_oauth_token", lambda: "fake")
+    commands = []
+
+    def run_claude(self, command, env, translator, on_usage):
+        commands.append(command)
+        translator.result = {"subtype": "success"}
+        return 0
+
+    monkeypatch.setattr(runner.Runner, "run_claude", run_claude)
+    config = {"agent": "claude-persistent", "model": "claude-opus-5-5", "disable_web": disable_web}
+    argv = launcher._agent_argv(config, "task")[1:]
+    expected = {"Agent", "Task", "Workflow", "ListAgents", "SendMessage",
+                "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Skill", "AskUserQuestion"}
+    if disable_web:
+        expected |= {"WebFetch", "WebSearch"}
+    for flag in ("--session-id", "--resume"):
+        assert runner.main(argv) == 0
+        command = commands[-1]
+        assert command[command.index(flag) + 1] == json.loads((tmp_path / "session.json").read_text())["session_id"]
+        assert command[command.index("--permission-mode") + 1] == "auto"
+        assert command[command.index("--setting-sources") + 1] == ""
+        assert "--disable-slash-commands" in command
+        assert "--dangerously-skip-permissions" not in command
+        assert "--strict-mcp-config" in command
+        tools = command[command.index("--tools") + 1]
+        settings = json.loads((tmp_path / "settings.json").read_text())
+        permissions = settings["permissions"]
+        denied = command[command.index("--disallowedTools") + 1:command.index("--tools")]
+        assert tools == "default" and "--allowedTools" not in command
+        assert set(denied) == expected
+        assert permissions == {"defaultMode": "auto", "deny": denied}
+        assert settings["disableWorkflows"] and not settings["autoMemoryEnabled"]
+        if disable_web:
+            sandbox = settings["sandbox"]
+            assert sandbox["enabled"] and sandbox["failIfUnavailable"]
+            assert not sandbox["allowUnsandboxedCommands"] and not sandbox["autoAllowBashIfSandboxed"]
+            assert sandbox["network"]["allowedDomains"] == []
+        else:
+            assert "sandbox" not in settings
+        identity = json.loads((tmp_path / "session.json").read_text())["identity"]
+        assert identity["tools"] == tools and identity["disallowed_tools"] == denied
+
+
+def test_capacity_probe_has_no_tools(monkeypatch):
+    def run_claude(self, command, env, translator, on_usage):
+        assert command[command.index("--permission-mode") + 1] == "dontAsk"
+        assert command[command.index("--tools") + 1] == ""
+        assert "--no-session-persistence" in command
+        with open(command[command.index("--settings") + 1]) as settings:
+            payload = json.load(settings)
+        assert "sandbox" not in payload
+        assert payload["permissions"]["defaultMode"] == "dontAsk"
+        return 0
+
+    monkeypatch.setattr(runner.Runner, "run_claude", run_claude)
+    monkeypatch.setattr(runner, "read_oauth_token", lambda: "fake")
+    assert runner.main(["--probe", "--model", "claude-opus-5-5"]) == 0
 
 
 def test_launcher_claude_auth_argv_and_container_args(tmp_path):
@@ -122,7 +174,7 @@ def test_launcher_claude_auth_argv_and_container_args(tmp_path):
     # The runner adds /goal itself; the stored prompt stays identical to Codex's.
     assert launcher._prompt_for_agent("claude-persistent", "BASE", add_goal_command=True) == "BASE"
     with pytest.raises(ValueError, match="Codex-only"):
-        launcher._agent_argv({**config, "codex_use_mcp": True}, "PROMPT")
+        launcher._agent_argv({**config, "serviceTier": "priority"}, "PROMPT")
 
 
 def test_claude_prompt_uses_native_cli_policy():

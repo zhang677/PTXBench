@@ -18,28 +18,13 @@ class CodexRunnerError(RuntimeError):
     pass
 
 
-_PTXBENCH_MCP_SERVER = "ptxbench-eval"
-_PTXBENCH_MCP_COMMAND = "/usr/local/bin/ptxbench-eval-mcp"
-_PTXBENCH_MCP_TOOL = "evaluate_kernel"
-_PTXBENCH_MCP_STARTUP_TIMEOUT_SECONDS = 10
-# The adapter gives the evaluator 930 seconds. Leave a small margin so Codex
-# receives the adapter's timeout feedback instead of cancelling the MCP call.
-_PTXBENCH_MCP_TOOL_TIMEOUT_SECONDS = 960
-
-
-def _ptxbench_mcp_server_config() -> dict[str, Any]:
-    return {
-        **({"env": {"PTXBENCH_KERNEL_LANGUAGE": os.environ["PTXBENCH_KERNEL_LANGUAGE"]}}
-           if os.environ.get("PTXBENCH_KERNEL_LANGUAGE") in {"cutedsl", "triton"} else {}),
-        "command": _PTXBENCH_MCP_COMMAND,
-        "args": [],
-        "cwd": "/workspace",
-        "enabled_tools": [_PTXBENCH_MCP_TOOL],
-        "required": True,
-        "startup_timeout_sec": _PTXBENCH_MCP_STARTUP_TIMEOUT_SECONDS,
-        "tool_timeout_sec": _PTXBENCH_MCP_TOOL_TIMEOUT_SECONDS,
-    }
-
+# Review on Codex upgrades (tested with 0.179.0). The model can select
+# multi-agent v2 independently of feature flags. Disable agents explicitly below.
+DISABLED_FEATURES = (
+    "apps", "plugins", "image_generation", "in_app_local_automation",
+    "memories", "external_agent_memory_import", "skill_mcp_dependency_install",
+    "default_mode_request_user_input", "send_message_to_user_async",
+)
 
 def _thread_start_params(
     *,
@@ -48,15 +33,15 @@ def _thread_start_params(
     service_tier: str | None = None,
     persistent_goal: bool = False,
     effort: str | None = None,
-    evaluation_via_mcp: bool = False,
 ) -> dict[str, Any]:
     config: dict[str, Any] = {
         "sandbox_workspace_write": {"network_access": not disable_web},
+        "web_search": "disabled" if disable_web else "live",
+        "agents": {"enabled": False},
+        "features": {**dict.fromkeys(DISABLED_FEATURES, False), "skip_host_skill_discovery": True},
+        "skills": {"bundled": {"enabled": False}, "include_instructions": False},
+        "mcp_servers": {},
     }
-    if disable_web:
-        config["web_search"] = "disabled"
-    if evaluation_via_mcp:
-        config["mcp_servers"] = {_PTXBENCH_MCP_SERVER: _ptxbench_mcp_server_config()}
     if persistent_goal and effort is not None:
         # Goal mode has no explicit turn/start request on which to override
         # effort, so make the configured effort sticky for every automatic
@@ -65,7 +50,8 @@ def _thread_start_params(
     params: dict[str, Any] = {
         "model": model,
         "cwd": "/workspace",
-        "approvalPolicy": "never" if disable_web else "on-request",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "auto_review",
         "sandbox": "workspace-write",
         "serviceName": "ptxbench-eval",
         # Codex goals require a non-ephemeral App Server thread. CODEX_HOME is
@@ -74,9 +60,6 @@ def _thread_start_params(
         "ephemeral": not persistent_goal,
         "config": config,
     }
-    if not disable_web:
-        # The headless runner cannot answer interactive network approvals.
-        params["approvalsReviewer"] = "auto_review"
     if service_tier is not None:
         params["serviceTier"] = service_tier
     return params
@@ -335,7 +318,6 @@ class AppServerClient:
         service_tier: str | None = None,
         disable_web: bool = False,
         goal: bool = False,
-        evaluation_via_mcp: bool = False,
     ) -> int:
         self.request(
             "initialize",
@@ -356,7 +338,6 @@ class AppServerClient:
                 service_tier=service_tier,
                 persistent_goal=goal,
                 effort=effort,
-                evaluation_via_mcp=evaluation_via_mcp,
             ),
         )
         thread = thread_result.get("thread")
@@ -453,7 +434,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effort")
     parser.add_argument("--service-tier")
     parser.add_argument("--disable-web", action="store_true")
-    parser.add_argument("--evaluation-via-mcp", action="store_true")
     parser.add_argument("--goal", action="store_true")
     parser.add_argument("--print-timeout", default="24h")
     args = parser.parse_args(argv)
@@ -472,7 +452,6 @@ def main(argv: list[str] | None = None) -> int:
             service_tier=args.service_tier,
             disable_web=args.disable_web,
             goal=args.goal,
-            evaluation_via_mcp=args.evaluation_via_mcp,
         )
     except (CodexRunnerError, OSError, subprocess.SubprocessError, ValueError) as exc:
         _emit({"event": "codex_runner_error", "error": str(exc)})

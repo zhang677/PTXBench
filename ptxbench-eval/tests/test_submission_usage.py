@@ -65,10 +65,10 @@ def test_queued_evaluation_counts_only_through_its_launching_response(tmp_path):
     assert checkpoints["a1"]["thinking_tokens"] == 100
 
 
-def test_mcp_evaluate_kernel_and_unresolved(tmp_path):
+def test_cli_function_call_and_unresolved(tmp_path):
     home, raw = write_run(tmp_path, [
         {"timestamp": "2026-11-19T16:00:00Z", "type": "response_item",
-         "payload": {"type": "function_call", "name": "mcp__ptxbench-eval__evaluate_kernel", "arguments": "{}"}},
+         "payload": {"type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": EVAL})}},
         token_count("2026-11-19T16:03:00Z", 70),
     ], [("before", "2026-11-19T15:59:00Z"), ("a1", "2026-11-19T16:00:01Z")])
     checkpoints, unresolved = su.submission_usage(su.rollouts(home), raw)

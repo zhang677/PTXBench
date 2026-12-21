@@ -7,7 +7,6 @@ import pytest
 
 from ptxbench_eval.candidate_policy import AUTOTUNE_BANNED, VERIFIER_SHA256
 from ptxbench_eval.python_kernel import validation_error
-from ptxbench_eval.codex_runner import _ptxbench_mcp_server_config
 from ptxbench_eval.evaluator import EvaluationInfrastructureError, Evaluator
 from ptxbench_eval.eval_mcp_server import _evaluate_kernel, _handle_request
 from ptxbench_eval.launcher import (
@@ -309,9 +308,8 @@ def test_python_gateway_bypasses_nvcc_and_preserves_feedback(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("language", ["cutedsl", "triton"])
-def test_python_mcp_selects_kernel_py(monkeypatch, language):
+def test_agy_python_mcp_selects_kernel_py(monkeypatch, language):
     monkeypatch.setenv("PTXBENCH_KERNEL_LANGUAGE", language)
-    assert _ptxbench_mcp_server_config()["env"] == {"PTXBENCH_KERNEL_LANGUAGE": language}
     monkeypatch.setenv("PTXBENCH_RUN_ID", "exp_000")
     monkeypatch.setenv("PTXBENCH_EVAL_EXCHANGE_DIR", "/workspace/exchange")
     observed = []
@@ -325,13 +323,13 @@ def test_python_mcp_selects_kernel_py(monkeypatch, language):
     assert "kernel.py" in response["result"]["tools"][0]["description"]
 
 
-@pytest.mark.parametrize("agent,use_mcp", [("codex", False), ("codex", True), ("agy", False)])
-def test_prepare_triton_agent_and_example_drift(tmp_path, agent, use_mcp):
+@pytest.mark.parametrize("agent", ["codex", "codex-persistent", "claude-persistent", "agy"])
+def test_prepare_triton_agent_and_example_drift(tmp_path, agent):
     write_inputs(tmp_path)
     settings = config(tmp_path)
     settings.update(language="triton", agent=agent, disable_web=True,
                     task_view="multiturn", feedback_style="multiturn",
-                    triton_example="example.py", codex_use_mcp=use_mcp)
+                    triton_example="example.py")
     for key in ["binding", "nvcc_gencode", "tvm_ffi_example"]:
         settings.pop(key)
     example_path = Path(__file__).resolve().parents[2] / "multiturn/prompts/examples/triton.py"
@@ -349,9 +347,10 @@ def test_prepare_triton_agent_and_example_drift(tmp_path, agent, use_mcp):
     prompt = registry.prompt_path("exp_000").read_text()
     assert "Triton" in prompt and "preallocated" in prompt
     assert "kernel.cu" not in prompt and "CuTeDSL" not in prompt
-    if use_mcp or agent == "agy":
+    if agent == "agy":
         assert "`evaluate_kernel` tool" in prompt
     else:
+        assert "evaluate_kernel" not in prompt
         assert "ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json" in prompt
     assert _cutedsl_mount_args(settings) == []
     assert "PTXBENCH_KERNEL_LANGUAGE=triton" in _evaluator_container_args(settings, "exp_000", tmp_path / "secret")

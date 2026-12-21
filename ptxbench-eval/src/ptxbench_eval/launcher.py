@@ -405,12 +405,13 @@ def _cutedsl_mount_args(config: dict[str, Any]) -> list[str]:
 
 
 _CODEX_AGENTS = frozenset({"codex", "codex-persistent"})
-# Agents with a shell that submit through the native `ptxbench-eval` command
-# (or Codex's optional MCP tool); AGY submits through MCP only.
+# Codex and Claude always submit through the native ptxbench-eval command.
 _CLI_AGENTS = _CODEX_AGENTS | {"claude-persistent"}
 
 
 def _agent_kind(config: dict[str, Any]) -> str:
+    if config.get("codex_use_mcp", False) is not False:
+        raise ValueError("codex_use_mcp was removed. Codex submits through the ptxbench-eval CLI.")
     value = str(config.get("agent", "agy")).strip().lower()
     if value == "antigravity":
         value = "agy"
@@ -423,13 +424,6 @@ def _add_goal_command(config: dict[str, Any], agent: str) -> bool:
     value = config.get("add_goal_command", agent == "agy")
     if not isinstance(value, bool):
         raise ValueError("add_goal_command must be true or false")
-    return value
-
-
-def _codex_use_mcp(config: dict[str, Any]) -> bool:
-    value = config.get("codex_use_mcp", False)
-    if not isinstance(value, bool):
-        raise ValueError("codex_use_mcp must be true or false")
     return value
 
 
@@ -576,8 +570,8 @@ def _agent_argv(config: dict[str, Any], prompt: str) -> list[str]:
     agent = _agent_kind(config)
     disable_web = _disable_web(config)
     if agent == "claude-persistent":
-        if _codex_use_mcp(config) or config.get("serviceTier"):
-            raise ValueError("codex_use_mcp and serviceTier are Codex-only")
+        if config.get("serviceTier"):
+            raise ValueError("serviceTier is Codex-only")
         command = ["ptxbench-claude-persistent", "--prompt", prompt, "--model", config["model"]]
         if config.get("effort"):
             command.extend(["--effort", config["effort"]])
@@ -626,8 +620,6 @@ def _agent_argv(config: dict[str, Any], prompt: str) -> list[str]:
         command.extend(["--effort", effort])
     if disable_web:
         command.append("--disable-web")
-    if _codex_use_mcp(config):
-        command.append("--evaluation-via-mcp")
     if _add_goal_command(config, agent):
         command.append("--goal")
     command.extend(["--print-timeout", config.get("print_timeout", "24h")])
@@ -651,7 +643,6 @@ def _prompt_for_agent(
     *,
     add_goal_command: bool = False,
     disable_web: bool = False,
-    evaluation_via_mcp: bool = False,
     agy_sandbox_shell: bool = False,
 ) -> str:
     prompt = base_prompt
@@ -670,12 +661,6 @@ def _prompt_for_agent(
                 "permitted external operation is calling the "
                 "`ptxbench-eval` MCP server's `evaluate_kernel` tool."
             )
-        elif evaluation_via_mcp:
-            policy = (
-                "Don't use web search. Only refer to local files.\n"
-                "Do not use browser or URL-reading tools. Submit kernels only by calling "
-                "the `ptxbench-eval` MCP server's `evaluate_kernel` tool."
-            )
         else:
             policy = (
                 "Don't use web search. Only refer to local files.\n"
@@ -692,7 +677,7 @@ def _prompt_for_agent(
 def _agent_prompt(
     *,
     target_speedup: float | int | None,
-    evaluation_via_mcp: bool = False,
+    agy_no_web: bool = False,
     task_view: str = "full",
     language: str = "cuda",
     cutedsl_version: str | None = None,
@@ -704,7 +689,7 @@ def _agent_prompt(
         "Submit each complete candidate for evaluation."
         if iterative else _goal_instructions(target_speedup)
     )
-    if evaluation_via_mcp:
+    if agy_no_web:
         evaluation_instructions = """Read and edit /workspace/kernel.cu. Submit every candidate by calling the
 `ptxbench-eval` MCP server's `evaluate_kernel` tool. It accepts no arguments
 and always evaluates /workspace/kernel.cu against /opt/ptxbench/workload.json.
@@ -810,9 +795,6 @@ def prepare(config: dict[str, Any]) -> Registry:
     agent = _agent_kind(config)
     CapacitySettings.from_config(config)
     add_goal_command = _add_goal_command(config, agent)
-    codex_use_mcp = _codex_use_mcp(config)
-    if codex_use_mcp and agent not in _CODEX_AGENTS:
-        raise ValueError("codex_use_mcp is only supported for the Codex agent")
     disable_web = _disable_web(config)
     if agent in _CODEX_AGENTS:
         _codex_service_tier(config)
@@ -848,14 +830,13 @@ def prepare(config: dict[str, Any]) -> Registry:
             _agent_prompt(
                 target_speedup=manifest.data.get("target_speedup"),
                 iterative=_iterative_prompt(config),
-                evaluation_via_mcp=(codex_use_mcp if agent in _CLI_AGENTS else disable_web),
+                agy_no_web=(agent == "agy" and disable_web),
                 task_view=task_view,
                 language=config["language"],
                 cutedsl_version=cutedsl_source["version"] if cutedsl_source else None,
             ),
             add_goal_command=add_goal_command,
             disable_web=disable_web,
-            evaluation_via_mcp=codex_use_mcp,
             agy_sandbox_shell=config.get("agy_sandbox_shell", False),
         )
         if kernel_policy:
@@ -1098,6 +1079,14 @@ def _validate_agent_task(
         raise ValueError(f"prepared experiment agent task changed for {run_id}")
 
 
+def same_experiment_config(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Older CLI experiments recorded the now-removed opt-in as false."""
+    if saved.get("codex_use_mcp") is False and "codex_use_mcp" not in current:
+        saved = saved.copy()
+        del saved["codex_use_mcp"]
+    return saved == current
+
+
 def _registry_for_launch(config: dict[str, Any]) -> Registry:
     """Reuse a prepared, config-identical experiment without re-querying it."""
     config = resolve_run_options(config)
@@ -1122,13 +1111,12 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
     if config.get("agent") in PERSISTENT_AGENTS:
         from .codex_persistent_runner import config_identity
         recorded, expected = config_identity(recorded), config_identity(expected)
-    if recorded != expected:
+    if not same_experiment_config(recorded, expected):
         raise ValueError(
             f"prepared experiment config differs from the launch config: {root}"
         )
     registry = Registry(root)
     agent = _agent_kind(config)
-    codex_use_mcp = _codex_use_mcp(config)
     for run in config["runs"]:
         run_id = run["run_id"]
         if not registry.run_path(run_id).is_file():
@@ -1167,16 +1155,12 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
                 f"prepared experiment agent prompt changed for {run_id}: {root}"
             )
         if agent in _CLI_AGENTS:
-            expected_instruction = (
-                "`ptxbench-eval` MCP server's `evaluate_kernel` tool"
-                if codex_use_mcp
-                else f"`ptxbench-eval /workspace/{'kernel.py' if snapshot.data['language'] in {'cutedsl', 'triton'} else 'kernel.cu'} /opt/ptxbench/workload.json`"
-            )
+            kernel = "kernel.py" if snapshot.data["language"] in {"cutedsl", "triton"} else "kernel.cu"
+            expected_instruction = f"`ptxbench-eval /workspace/{kernel} /opt/ptxbench/workload.json`"
             if expected_instruction not in prompt:
-                mode = "MCP" if codex_use_mcp else "native command-line"
                 raise ValueError(
                     f"prepared experiment prompt for {run_id} does not use the "
-                    f"configured {_agent_harness(agent)} {mode} evaluator; use a new experiment_root"
+                    f"configured {_agent_harness(agent)} native command-line evaluator; use a new experiment_root"
                 )
     return registry
 
@@ -1492,9 +1476,9 @@ def _start_eval_exchange(
 
 
 def _uses_eval_exchange(config: dict[str, Any]) -> bool:
-    # Managed Codex shells can have a separate loopback even with web access.
-    # Both the CLI and MCP client can use the launcher-side gateway broker.
-    return _disable_web(config) or _agent_kind(config) in _CODEX_AGENTS
+    # Broker CLI submissions outside the agent's network namespace and keep
+    # gateway credentials out of web-enabled Codex and Claude containers.
+    return _disable_web(config) or _agent_kind(config) in _CLI_AGENTS
 
 
 def _evaluator_container_args(

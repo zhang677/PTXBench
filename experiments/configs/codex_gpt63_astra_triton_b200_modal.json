@@ -9,7 +9,6 @@
   "token_budget": 1000000,
   "token_budget_accounting": "weighted",
   "max_turns": 9,
-  "codex_use_mcp": false,
   "disable_web": true,
   "add_goal_command": false,
   "feedback_style": "multiturn",
