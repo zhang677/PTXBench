@@ -242,7 +242,7 @@ def test_prepare_cutedsl_context_prompt_and_readonly_mount(tmp_path, version):
     assert "ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json" in prompt
     assert "kernel.cu" not in prompt and "TVM-FFI" not in prompt
     assert _cutedsl_mount_args(settings) == ["-v", f"{root}:/workspace/cutedsl:ro"]
-    assert "PTXBENCH_KERNEL_LANGUAGE=cutedsl" in _evaluator_container_args(settings, "exp_000", tmp_path / "secret")
+    assert "PTXBENCH_KERNEL_LANGUAGE=cutedsl" in _evaluator_container_args(settings, "exp_000")
     prepare(settings)
     _registry_for_launch(settings)
     (tmp_path / "example.py").write_text(example + "# changed\n")
@@ -353,7 +353,7 @@ def test_prepare_triton_agent_and_example_drift(tmp_path, agent):
         assert "evaluate_kernel" not in prompt
         assert "ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json" in prompt
     assert _cutedsl_mount_args(settings) == []
-    assert "PTXBENCH_KERNEL_LANGUAGE=triton" in _evaluator_container_args(settings, "exp_000", tmp_path / "secret")
+    assert "PTXBENCH_KERNEL_LANGUAGE=triton" in _evaluator_container_args(settings, "exp_000")
     provenance = registry.get_run("exp_000")["artifact_provenance"]
     assert provenance["triton_example_sha256"] == hashlib.sha256(example.encode()).hexdigest()
     assert "cutedsl_source" not in provenance and "tvm_ffi_example_sha256" not in provenance
@@ -485,39 +485,58 @@ def test_reject_per_run_budget_overrides(tmp_path, key, value):
         prepare(settings)
 
 
-def test_agy_sandbox_shell_prepare(tmp_path):
+@pytest.mark.parametrize("disable_web", [True, False])
+def test_agy_cli_tools_and_prompt(tmp_path, disable_web):
     from ptxbench_eval import launcher
 
     write_inputs(tmp_path)
-    settings = dict(config(tmp_path), agent="agy", disable_web=True, agy_sandbox_shell=True)
+    settings = dict(config(tmp_path), agent="agy", disable_web=disable_web,
+                    agy_sandbox_shell=disable_web, add_goal_command=False,
+                    language="cutedsl", cutedsl_source=str(snapshot(tmp_path)),
+                    cutedsl_example="example.py", task_view="multiturn",
+                    feedback_style="multiturn", target_speedup=4.0)
+    for key in ("binding", "nvcc_gencode", "tvm_ffi_example"):
+        settings.pop(key)
+    (tmp_path / "example.py").write_text("def run(): pass")
     registry = prepare(settings)
-    home = registry.root / "antigravity_home/exp_000/.gemini"
-    agent = (home / "config/agents/ptxbench-no-web/agent.md").read_text()
-    assert "commandExecutionPolicy: sandbox" in agent
-    assert "inheritMcp: true" in agent and "subagent: false" in agent
-    for tool in ("read_file", "write_file", "edit_file", "run_command"):
-        assert f"  - {tool}\n" in agent
-    for tool in ("grep_search", "list_dir", "multi_replace_file_content", "search_web"):
-        assert tool not in agent
-    options = json.loads((home / "antigravity-cli/settings.json").read_text())
-    assert options["enableTerminalSandbox"] is True
-    assert options["toolPermission"] == "proceed-in-sandbox"
-    assert options["agentMode"] == "accept-edits"
-    assert options["internetPolicy"] == "deny"
-    assert set(options["permissions"]["deny"]) == {"read_url(*)", "execute_url(*)", "download_url(*)"}
-    assert "mcp(ptxbench-eval/evaluate_kernel)" in options["permissions"]["allow"]
-    assert not any("command(" in rule for rule in options["permissions"]["allow"])
+    _registry_for_launch(settings)
     prompt = registry.prompt_path("exp_000").read_text()
-    assert "ls, find, and grep" in prompt and "evaluate_kernel" in prompt
-    assert "terminal, or command tools" not in prompt
+    assert "ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json" in prompt
+    assert "MCP" not in prompt
+    for agent in ("codex-persistent", "claude-persistent"):
+        other = prepare(dict(settings, agent=agent, agy_sandbox_shell=False,
+                             experiment_root=str(tmp_path / agent)))
+        assert other.prompt_path("exp_000").read_text() == prompt
+
     command = launcher._agent_argv(settings, prompt)
-    assert command[:2] == ["ptxbench-agy-sandbox", "agy"]
-    assert "--sandbox" in command and "--dangerously-skip-permissions" not in command
-    assert "systempaths=unconfined" in launcher._agent_container_security_args(
-        "agy", disable_web=True, agy_sandbox_shell=True
-    )
-    assert launcher._agent_container_security_args("agy", disable_web=True) == []
-    assert "run_command" not in launcher._agy_no_web_agent_definition()
+    name = command[command.index("--agent") + 1]
+    home = registry.root / "antigravity_home/exp_000/.gemini"
+    definition = home / "config/agents" / name / "agent.md"
+    text = definition.read_text()
+    tools = {line[4:] for line in text.splitlines() if line.startswith("  - ")}
+    expected = {"read_file", "write_file", "edit_file", "run_command"}
+    if not disable_web:
+        expected.update(["search_web", "read_url_content"])
+    assert tools == expected
+    assert "inheritMcp: false" in text and "subagent: false" in text
+    assert not (home / "config/mcp_config.json").exists()
+    assert "--dangerously-skip-permissions" not in command
+    assert ("--sandbox" in command) == disable_web
+    options = json.loads((home / "antigravity-cli/settings.json").read_text())
+    allow = options["permissions"]["allow"]
+    assert not any(rule.startswith("mcp(") for rule in allow)
+    if disable_web:
+        assert command[:2] == ["ptxbench-agy-sandbox", "agy"]
+        assert "commandExecutionPolicy: sandbox" in text
+        assert options["enableTerminalSandbox"] is True
+        assert options["toolPermission"] == "proceed-in-sandbox"
+        assert options["agentMode"] == "accept-edits"
+        assert options["internetPolicy"] == "deny"
+        assert set(options["permissions"]["deny"]) == {"read_url(*)", "execute_url(*)", "download_url(*)"}
+        assert not any(rule.startswith("command(") for rule in allow)
+    definition.write_text("old agent")
+    with pytest.raises(ValueError, match="AGY tool list"):
+        _registry_for_launch(settings)
 
 
 @pytest.mark.parametrize("changes", [{"agy_sandbox_shell": "true"}, {"agent": "codex"}, {"disable_web": False}])

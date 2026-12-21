@@ -61,11 +61,15 @@ def _matches_kernel_policy(saved: Any, expected: dict[str, str] | None) -> bool:
     return isinstance(saved, dict) and saved.get("id") == expected["id"]
 
 
-def _iterative_prompt(config: dict[str, Any]) -> bool:
-    """Use the same goal-free instructions in both paper refinement conditions."""
+def _refinement_enabled(config: dict[str, Any]) -> bool:
     return (config.get("feedback_style") in ("multiturn", "blind")
             and config.get("task_view") == "multiturn"
-            and config.get("add_goal_command") is False and not config.get("target_speedup"))
+            and config.get("add_goal_command") is False)
+
+
+def _iterative_prompt(config: dict[str, Any]) -> bool:
+    """Use the same goal-free instructions in both paper refinement conditions."""
+    return _refinement_enabled(config) and not config.get("target_speedup")
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -433,51 +437,49 @@ def _agent_harness(agent: str) -> str:
     return "claude" if agent == "claude-persistent" else "codex"
 
 
-_AGY_NO_WEB_AGENT = "ptxbench-no-web"
+def _agy_uses_mcp(config: dict[str, Any]) -> bool:
+    # No-web runs without a shell can only submit through the fixed MCP tool.
+    return _agent_kind(config) == "agy" and _disable_web(config) and not config.get("agy_sandbox_shell")
 
 
-def _agy_no_web_agent_definition(*, sandbox_shell: bool = False) -> str:
-    if sandbox_shell:
-        tools = "  - read_file\n  - write_file\n  - edit_file\n  - run_command"
-        policy = "sandbox"
-        scope = "with sandboxed local commands"
+def _agy_agent_name(disable_web: bool) -> str:
+    return "ptxbench-no-web" if disable_web else "ptxbench-web"
+
+
+def _agy_agent_definition(config: dict[str, Any]) -> str:
+    disable_web = _disable_web(config)
+    mcp = _agy_uses_mcp(config)
+    if mcp:
+        tools = ["list_dir", "view_file", "grep_search", "write_to_file",
+                 "replace_file_content", "multi_replace_file_content"]
+        policy = "commandExecutionPolicy: off\n"
+        kernel = "kernel.cu" if config["language"] == "cuda" else "kernel.py"
         instructions = (
-            "Work only with files under /workspace and the provided workload.\n"
-            "Use sandboxed commands such as ls, find, and grep to discover local files.\n"
-            "Do not request unsandboxed commands. Do not use browser, URL-reading, "
+            f"Create and revise /workspace/{kernel} with the file tools. "
+            "Evaluate it only with the ptxbench-eval MCP server's evaluate_kernel tool. "
+            "Do not use terminal, browser, URL-reading, web-search, or subagent tools."
         )
     else:
-        tools = """  - list_dir
-  - view_file
-  - grep_search
-  - write_to_file
-  - replace_file_content
-  - multi_replace_file_content"""
-        policy = "off"
-        scope = "without web or shell access"
+        tools = ["read_file", "write_file", "edit_file", "run_command"]
+        if not disable_web:
+            tools.extend(["search_web", "read_url_content"])
+        policy = "commandExecutionPolicy: sandbox\n" if disable_web else ""
         instructions = (
-            "Work only with the files under /workspace. Do not use terminal, command,\n"
-            "browser, URL-reading, "
+            "Use only sandboxed commands. Never request unsandboxed execution."
+            if disable_web else "Work on the provided workload in /workspace."
         )
+    tool_list = "\n".join(f"  - {tool}" for tool in tools)
     return f"""---
-name: ptxbench-no-web
-description: Implements and evaluates one PTXBench CUDA kernel {scope}.
+name: {_agy_agent_name(disable_web)}
+description: Implements and evaluates one PTXBench kernel.
 tools:
-{tools}
+{tool_list}
 mainAgent: true
 subagent: false
-inheritMcp: true
-commandExecutionPolicy: {policy}
----
+inheritMcp: {str(mcp).lower()}
+{policy}---
 
-# PTXBench no-web agent
-
-{instructions}web-search, subagent, or external-network tools.
-
-Create and revise /workspace/kernel.cu with the file tools. Evaluate it only by
-calling the `ptxbench-eval` MCP server's `evaluate_kernel` tool. That tool
-takes no arguments, evaluates the fixed kernel and workload paths, and waits
-for complete feedback. Never try to invoke `ptxbench-eval` through a shell.
+{instructions}
 """
 
 
@@ -593,12 +595,9 @@ def _agent_argv(config: dict[str, Any], prompt: str) -> list[str]:
             [
                 "--output-format",
                 "stream-json",
-                *(
-                    ["--agent", _AGY_NO_WEB_AGENT]
-                    if disable_web
-                    else []
-                ),
-                *([] if disable_web else ["--dangerously-skip-permissions"]),
+                "--agent", _agy_agent_name(disable_web),
+                *([] if _add_goal_command(config, agent) or _agy_uses_mcp(config)
+                  else ["--disable-slash-commands"]),
                 "--print-timeout",
                 config.get("print_timeout", "24h"),
             ]
@@ -643,18 +642,11 @@ def _prompt_for_agent(
     *,
     add_goal_command: bool = False,
     disable_web: bool = False,
-    agy_sandbox_shell: bool = False,
+    agy_mcp: bool = False,
 ) -> str:
     prompt = base_prompt
     if disable_web:
-        if agy_sandbox_shell:
-            policy = (
-                "Use local files only. Use sandboxed commands such as ls, find, and grep "
-                "to discover the available headers. Never request unsandboxed execution. "
-                "Do not use web search, browser, URL-reading, or network tools. "
-                "Submit only through the `ptxbench-eval` MCP server's `evaluate_kernel` tool."
-            )
-        elif agent == "agy":
+        if agy_mcp:
             policy = (
                 "Don't use web search. Only refer to local files.\n"
                 "Do not use browser, URL-reading, terminal, or command tools. The only "
@@ -677,7 +669,7 @@ def _prompt_for_agent(
 def _agent_prompt(
     *,
     target_speedup: float | int | None,
-    agy_no_web: bool = False,
+    agy_mcp: bool = False,
     task_view: str = "full",
     language: str = "cuda",
     cutedsl_version: str | None = None,
@@ -689,7 +681,7 @@ def _agent_prompt(
         "Submit each complete candidate for evaluation."
         if iterative else _goal_instructions(target_speedup)
     )
-    if agy_no_web:
+    if agy_mcp:
         evaluation_instructions = """Read and edit /workspace/kernel.cu. Submit every candidate by calling the
 `ptxbench-eval` MCP server's `evaluate_kernel` tool. It accepts no arguments
 and always evaluates /workspace/kernel.cu against /opt/ptxbench/workload.json.
@@ -796,6 +788,7 @@ def prepare(config: dict[str, Any]) -> Registry:
     CapacitySettings.from_config(config)
     add_goal_command = _add_goal_command(config, agent)
     disable_web = _disable_web(config)
+    agy_mcp = _agy_uses_mcp(config)
     if agent in _CODEX_AGENTS:
         _codex_service_tier(config)
     harness = _agent_harness(agent)
@@ -830,14 +823,14 @@ def prepare(config: dict[str, Any]) -> Registry:
             _agent_prompt(
                 target_speedup=manifest.data.get("target_speedup"),
                 iterative=_iterative_prompt(config),
-                agy_no_web=(agent == "agy" and disable_web),
+                agy_mcp=agy_mcp,
                 task_view=task_view,
                 language=config["language"],
                 cutedsl_version=cutedsl_source["version"] if cutedsl_source else None,
             ),
             add_goal_command=add_goal_command,
             disable_web=disable_web,
-            agy_sandbox_shell=config.get("agy_sandbox_shell", False),
+            agy_mcp=agy_mcp,
         )
         if kernel_policy:
             prompt += (
@@ -926,13 +919,6 @@ def prepare(config: dict[str, Any]) -> Registry:
             ):
                 example_label = _language_label(config["language"])
                 raise ValueError(f"existing run {run_id} has a different {example_label} example")
-            token_path = registry.root / "secrets" / f"{run_id}.token"
-            env_path = registry.root / "secrets" / f"{run_id}.env"
-            if token_path.exists() and not env_path.exists():
-                env_path.write_text(
-                    f"PTXBENCH_RUN_TOKEN={token_path.read_text().strip()}\n"
-                )
-                env_path.chmod(0o600)
             continue
         workspace = registry.root / "workspaces" / run_id
         workspace.mkdir(parents=True, exist_ok=True)
@@ -981,34 +967,25 @@ def prepare(config: dict[str, Any]) -> Registry:
         if agent == "agy":
             settings = agent_home / ".gemini" / "antigravity-cli" / "settings.json"
             settings.parent.mkdir(parents=True, exist_ok=True)
-            settings_payload: dict[str, Any] = {"modelProvider": "gemini"}
+            allow = ["read_file(/workspace)", "read_file(/opt)", "write_file(/workspace)"]
+            settings_payload: dict[str, Any] = {"modelProvider": "gemini", "permissions": {"allow": allow}}
             if disable_web:
-                sandbox_shell = config.get("agy_sandbox_shell", False)
-                if sandbox_shell:
+                settings_payload.update(enableTerminalSandbox=not agy_mcp, internetPolicy="deny")
+                deny = ["read_url(*)", "execute_url(*)"]
+                if agy_mcp:
+                    allow.append("mcp(ptxbench-eval/evaluate_kernel)")
+                    deny.extend(["command(*)", "unsandboxed(*)"])
+                else:
+                    # In AGY 1.6 unsandboxed(*) also denies sandboxed commands.
                     settings_payload.update(agentMode="accept-edits", toolPermission="proceed-in-sandbox")
-                settings_payload.update(
-                    {
-                        "enableTerminalSandbox": sandbox_shell,
-                        "internetPolicy": "deny",
-                        "permissions": {
-                            "allow": [
-                                "read_file(/workspace)",
-                                "read_file(/opt)",
-                                "write_file(/workspace)",
-                                "mcp(ptxbench-eval/evaluate_kernel)",
-                            ],
-                            "deny": [
-                                # In AGY 1.6, unsandboxed(*) also denies sandboxed commands.
-                                *(["download_url(*)"] if sandbox_shell else ["command(*)", "unsandboxed(*)"]),
-                                "read_url(*)",
-                                "execute_url(*)",
-                            ],
-                        },
-                    }
-                )
+                    deny.append("download_url(*)")
+                settings_payload["permissions"]["deny"] = deny
+            else:
+                settings_payload.update(agentMode="accept-edits")
+                allow.extend(["command(*)", "read_url(*)"])
             atomic_write_json(settings, settings_payload)
-            if disable_web:
-                customization_root = agent_home / ".gemini" / "config"
+            customization_root = agent_home / ".gemini" / "config"
+            if agy_mcp:
                 atomic_write_json(
                     customization_root / "mcp_config.json",
                     {
@@ -1025,19 +1002,9 @@ def prepare(config: dict[str, Any]) -> Registry:
                         }
                     },
                 )
-                agent_definition = (
-                    customization_root
-                    / "agents"
-                    / _AGY_NO_WEB_AGENT
-                    / "agent.md"
-                )
-                agent_definition.parent.mkdir(parents=True, exist_ok=True)
-                definition = _agy_no_web_agent_definition(sandbox_shell=sandbox_shell)
-                if _iterative_prompt(config):
-                    definition = definition.replace("complete feedback", "a response")
-                if config["language"] in {"cutedsl", "triton"}:
-                    definition = definition.replace("kernel.cu", "kernel.py")
-                agent_definition.write_text(definition)
+            definition = customization_root / "agents" / _agy_agent_name(disable_web) / "agent.md"
+            definition.parent.mkdir(parents=True, exist_ok=True)
+            definition.write_text(_agy_agent_definition(config))
         token = registry.create_run(
             run_id=run_id,
             manifest=manifest.data,
@@ -1055,9 +1022,6 @@ def prepare(config: dict[str, Any]) -> Registry:
         token_path = registry.root / "secrets" / f"{run_id}.token"
         token_path.write_text(token + "\n")
         token_path.chmod(0o600)
-        env_path = registry.root / "secrets" / f"{run_id}.env"
-        env_path.write_text(f"PTXBENCH_RUN_TOKEN={token}\n")
-        env_path.chmod(0o600)
     experiment_record = registry.root / "experiment.json"
     if not experiment_record.exists():
         atomic_write_json(
@@ -1117,6 +1081,7 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
         )
     registry = Registry(root)
     agent = _agent_kind(config)
+    agy_mcp = _agy_uses_mcp(config)
     for run in config["runs"]:
         run_id = run["run_id"]
         if not registry.run_path(run_id).is_file():
@@ -1154,7 +1119,12 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
             raise ValueError(
                 f"prepared experiment agent prompt changed for {run_id}: {root}"
             )
-        if agent in _CLI_AGENTS:
+        if agent == "agy" and not agy_mcp:
+            home = _agent_home(registry, run_id, agent) / ".gemini/config/agents"
+            definition = home / _agy_agent_name(_disable_web(config)) / "agent.md"
+            if not definition.is_file() or definition.read_text() != _agy_agent_definition(config):
+                raise ValueError(f"prepared run {run_id} has a different AGY tool list; use a new experiment_root")
+        if not agy_mcp:
             kernel = "kernel.py" if snapshot.data["language"] in {"cutedsl", "triton"} else "kernel.cu"
             expected_instruction = f"`ptxbench-eval /workspace/{kernel} /opt/ptxbench/workload.json`"
             if expected_instruction not in prompt:
@@ -1475,31 +1445,12 @@ def _start_eval_exchange(
     return stop, thread
 
 
-def _uses_eval_exchange(config: dict[str, Any]) -> bool:
-    # Broker CLI submissions outside the agent's network namespace and keep
-    # gateway credentials out of web-enabled Codex and Claude containers.
-    return _disable_web(config) or _agent_kind(config) in _CLI_AGENTS
-
-
-def _evaluator_container_args(
-    config: dict[str, Any], run_id: str, secret_env: Path
-) -> list[str]:
-    if _uses_eval_exchange(config):
-        return [
-            *(["-e", f"PTXBENCH_KERNEL_LANGUAGE={config['language']}"]
-              if config.get("language") in {"cutedsl", "triton"} else []),
-            "-e",
-            f"PTXBENCH_RUN_ID={run_id}",
-            "-e",
-            "PTXBENCH_EVAL_EXCHANGE_DIR=/workspace/.ptxbench-eval-exchange",
-        ]
+def _evaluator_container_args(config: dict[str, Any], run_id: str) -> list[str]:
     return [
-        "-e",
-        f"PTXBENCH_GATEWAY_URL={config['gateway_url']}",
-        "-e",
-        f"PTXBENCH_RUN_ID={run_id}",
-        "--env-file",
-        str(secret_env),
+        *(["-e", f"PTXBENCH_KERNEL_LANGUAGE={config['language']}"]
+          if config.get("language") in {"cutedsl", "triton"} else []),
+        "-e", f"PTXBENCH_RUN_ID={run_id}",
+        "-e", "PTXBENCH_EVAL_EXCHANGE_DIR=/workspace/.ptxbench-eval-exchange",
     ]
 
 
@@ -1536,10 +1487,13 @@ def _finish_token_watcher(
         raise TimeoutError(f"token watcher did not finish within {timeout}s of agent exit")
 
 
-def _agy_refinement(record, validation, result_event, *, delivered):
+def _agy_refinement(record, validation, result_event):
     """Continue only a clean voluntary exit that advanced this conversation."""
-    if (not record.get("max_turns") or not delivered or record.get("stop_request")
-            or validation["reason"] not in ("blind_submission", "goal_met", "latest_evaluator_result_incorrect")):
+    if not record.get("max_turns") or record.get("stop_request"):
+        return None
+    if validation["reason"] not in {
+        "blind_submission", "goal_met", "target_speedup_not_met", "latest_evaluator_result_incorrect",
+    }:
         return None
     prior = record.get("agy_continuations", [])
     turns = validation["canonical_turns"]
@@ -1627,12 +1581,11 @@ def _launch_session(
         kind = "claude" if agent == "claude-persistent" else "codex"
         persistent_mount = ["-v", f"{state_home}:/var/ptxbench-{kind}-state",
                             "-e", f"PTXBENCH_{kind.upper()}_STATE_DIR=/var/ptxbench-{kind}-state"]
-    secret_env = registry.root / "secrets" / f"{run_id}.env"
     prompt = registry.prompt_path(run_id).read_text()
     container_name = _container_name(run_id)
     credential_env = _agent_credential_env(agent)
     agent_runtime_args = ["-e", credential_env] if credential_env else ["-i"]
-    evaluator_args = _evaluator_container_args(config, run_id, secret_env)
+    evaluator_args = _evaluator_container_args(config, run_id)
     command = [
         "docker",
         "run",
@@ -1663,6 +1616,7 @@ def _launch_session(
         config["agent_image"],
     ]
     continuations = initial_record.get("agy_continuations", [])
+    start_turns = registry.canonical_turn_count(run_id) if agent == "agy" else 0
     if continuations:
         command.extend(_agent_argv(config, BLIND_REFINEMENT_PROMPT))
         command.extend(["--conversation", continuations[-1]["conversation_id"]])
@@ -1683,12 +1637,7 @@ def _launch_session(
             bufsize=1,
         )
         registry.set_process(run_id, pid=process.pid, container_name=container_name)
-    exchange_stop: threading.Event | None = None
-    exchange_thread: threading.Thread | None = None
-    if _uses_eval_exchange(config):
-        exchange_stop, exchange_thread = _start_eval_exchange(
-            config, registry, run_id, workspace
-        )
+    exchange_stop, exchange_thread = _start_eval_exchange(config, registry, run_id, workspace)
     if agent_auth is not None:
         assert process.stdin is not None
         process.stdin.write(agent_auth)
@@ -1697,7 +1646,6 @@ def _launch_session(
     policy_violation: dict[str, Any] | None = None
     agy_result_event: dict[str, Any] | None = None
     agy_permission_denial: str | None = None
-    agy_delivered = False
     sandbox_required = config.get("agy_sandbox_shell", False)
     codex_goal_warning: dict[str, Any] | None = None
     codex_goal_warning_notice: str | None = None
@@ -1777,9 +1725,6 @@ def _launch_session(
                         break
                 if event.get("event") == "result":
                     agy_result_event = event
-                step = event.get("step_update") or {}
-                if step.get("tool_name") == "call_mcp_tool":
-                    agy_delivered = step.get("state") == "DONE"
                 permission_notice = _agy_permission_denial_notice(event)
                 if permission_notice is not None:
                     agy_permission_denial = permission_notice
@@ -1871,10 +1816,10 @@ def _launch_session(
                 result_event=agy_result_event,
                 permission_denial_notice=agy_permission_denial,
             )
-            followup = _agy_refinement(
-                current, completion_validation, agy_result_event,
-                delivered=agy_delivered and _iterative_prompt(config),
-            )
+            # The registry records completed evaluations for both CLI and MCP.
+            followup = None
+            if _refinement_enabled(config) and completion_validation["canonical_turns"] > start_turns:
+                followup = _agy_refinement(current, completion_validation, agy_result_event)
             if followup:
                 # Remain non-terminal while the same worker continues the session.
                 registry.update_run(run_id, status="prepared", agy_continuations=[*continuations, followup])

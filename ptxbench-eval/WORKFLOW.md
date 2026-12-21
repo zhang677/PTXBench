@@ -44,10 +44,10 @@ rewritten; resolved configs and ownership/cleanup evidence go under
 
 ## Coding agent tools
 
-Codex and Claude submit evaluations through a file exchange in the agent
-workspace. The launcher forwards each request to the gateway and
-returns its response. This works when the Codex sandbox has its own loopback
-interface. The `disable_web` setting still controls web access independently.
+Codex, Claude Code and Antigravity (AGY) submit evaluations through a file
+exchange in the agent workspace. The launcher holds the gateway token and
+forwards each request. The evaluator CLI works without network access in the
+agent shell. The `disable_web` setting controls web access independently.
 
 Both modes use Codex `on-request` with `auto_review` and Claude Code `auto`.
 With `disable_web: true`, Codex disables web search and sandbox network access.
@@ -239,8 +239,7 @@ order. Submit it with:
 ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json
 ```
 
-Antigravity’s no-web MCP evaluator selects the same Python file. The
-gateway checks Python syntax without executing it, then submits
+The gateway checks Python syntax without executing it, then submits
 `language: "python"`, `kernel.py::run`, and the CuTeDSL dependencies to the
 profiling service for JIT compilation, sanitization, and benchmarking.
 The service must have `nvidia-cutlass-dsl` and `cuda-python` installed;
@@ -259,7 +258,7 @@ The agent writes a self-contained `/workspace/kernel.py` with a Python
 outputs in definition order, and launches `@triton.jit` kernels to fill those
 outputs. PyTorch may provide tensor views, but must not compute the result.
 Use the same `ptxbench-eval /workspace/kernel.py /opt/ptxbench/workload.json`
-command as CuTeDSL; Antigravity’s no-web MCP evaluator also selects `kernel.py` automatically.
+command as CuTeDSL.
 
 The gateway checks Python syntax without importing the submission and sends
 `language: "triton"`, `kernel.py::run`, and the `triton` dependency to the
@@ -305,16 +304,31 @@ Submitted-source excerpts are matched to traceback paths, so library frames are
 not relabeled as lines in `kernel.py` or `kernel.cu`. Sanitizer checks and FLA
 backend selection are unchanged, including `FLA_TILELANG=0` in the LA references.
 
-## Sandboxed local commands in AGY
+## Antigravity tools and evaluation
 
-Set `"agent": "agy"`, `"disable_web": true` and `"agy_sandbox_shell": true` at
-the top level to enable local file discovery with `ls`, `find` and `grep`.
-Use a new experiment directory and rebuild the Antigravity image with
-`agy_version` set to `1.6.1` in the AccRL launcher. Existing no-web configs
-default to file tools only. Both modes submit through the fixed-path
-`ptxbench-eval/evaluate_kernel` MCP tool.
+Use AGY 1.6.1 and a fresh experiment directory. The AccRL launcher accepts
+`"agy_version": "1.6.1"` with `"build_images": true`. Both modes below use
+the same benchmark prompts and `ptxbench-eval` commands as Codex and Claude
+Code for the same workload and web setting. Each uses a custom main agent
+with file reading, writing, editing and command execution. Neither inherits MCP
+servers or lists subagent tools.
 
-Use this option on a Linux host that supports nested user namespaces.
+* For web access, set `"disable_web": false`. The allowlist adds
+  `search_web` and `read_url_content`. On AGY 1.6.1, Gemini 4 Neon exposes
+  `search_web` and omits the standalone URL reader. AGY can also supply
+  `manage_task` in both modes.
+* For offline commands, set `"disable_web": true` and `"agy_sandbox_shell": true`.
+  The shell runs in a private network namespace and submits through the file exchange.
+
+For older no-web experiments that omit `agy_sandbox_shell` or set it to false,
+AGY has no shell and submits through the fixed-path MCP adapter.
+
+With multiturn tasks, multiturn or blind feedback and `add_goal_command` set
+to false, AGY can resume the same conversation after a clean exit that added
+an evaluation. A speedup target does not disable this behavior. Turn and token
+limits still apply.
+
+Use the sandboxed shell on a Linux host that supports nested user namespaces.
 The launcher uses the same Docker security options as the Claude runner
 so AGY can mount a private proc filesystem. It stops the agent if AGY
 reports a permission mode other than `proceed-in-sandbox`. The Bash startup

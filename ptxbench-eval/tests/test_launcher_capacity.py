@@ -166,18 +166,19 @@ def batch(tmp_path, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("agent", ["codex", "codex-persistent", "claude-persistent"])
+@pytest.mark.parametrize("agent", ["codex", "codex-persistent", "claude-persistent", "agy"])
 @pytest.mark.parametrize("disable_web", [True, False])
 def test_cli_uses_exchange(batch, agent, disable_web):
     config = dict(batch.config, agent=agent, language="cutedsl", disable_web=disable_web)
-    args = launcher._evaluator_container_args(config, "diag", batch.registry.root / "secret.env")
+    args = launcher._evaluator_container_args(config, "diag")
     assert "PTXBENCH_EVAL_EXCHANGE_DIR=/workspace/.ptxbench-eval-exchange" in args
     assert "PTXBENCH_RUN_ID=diag" in args
     assert "PTXBENCH_KERNEL_LANGUAGE=cutedsl" in args
     assert "--env-file" not in args
     assert not any(arg.startswith("PTXBENCH_GATEWAY_URL=") for arg in args)
     command = launcher._agent_argv(config, "test")
-    assert ("--disable-web" in command) is disable_web
+    if agent != "agy":
+        assert ("--disable-web" in command) is disable_web
     assert "--evaluation-via-mcp" not in command
 
 
@@ -207,7 +208,6 @@ def test_capacity_stops_active_and_queued_runs_preserving_results(batch, monkeyp
         exchange_stops.append(stop)
         return stop, SimpleNamespace(join=lambda timeout: None)
 
-    monkeypatch.setattr(launcher, "_uses_eval_exchange", lambda config: True)
     monkeypatch.setattr(launcher, "_start_eval_exchange", start_exchange)
 
     def watcher_reconcile():
@@ -478,3 +478,28 @@ def test_agy_bash_startup_blocks_outer_network_and_clears_key():
     env["PTXBENCH_AGENT_NETNS"] = "simulated-outer-namespace"
     subprocess.run(["bash", "-c", 'test -z "$GEMINI_API_KEY" && test -z "$BASH_ENV"'],
                    env=env, check=True)
+
+
+@pytest.mark.parametrize("disable_web", [True, False])
+def test_agy_continues_after_cli_feedback_only_with_progress(batch, disable_web):
+    batch.config.update(agent="agy", disable_web=disable_web, agy_sandbox_shell=disable_web,
+                        add_goal_command=False, target_speedup=4.0, task_view="multiturn",
+                        feedback_style="multiturn", max_turns=9)
+    result = {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "session"}}
+    def submit():
+        batch.registry.append_turn(run_id="cli", action_id="one", source="kernel", feedback="passed",
+                                   traces=[], all_passed=True, min_speedup=1.1,
+                                   usage_snapshot=None, replay_count=0)
+
+    batch.add("cli", before=submit, events=[result])
+    record = batch.registry.get_run("cli")
+    batch.registry.update_run("cli", max_turns=9, manifest=dict(record["manifest"], target_speedup=4.0))
+    run = batch.config["runs"][0]
+    assert launcher._launch_session(batch.config, batch.registry, run) is None
+    expected = [{"after_turn": 1, "conversation_id": "session"}]
+    assert batch.registry.get_run("cli")["agy_continuations"] == expected
+    batch.agents["cli"] = FakeAgent(events=[result])
+    assert launcher._launch_session(batch.config, batch.registry, run) == 0
+    final = batch.registry.get_run("cli")
+    assert final["completion_validation"]["reason"] == "no_new_submission"
+    assert final["agy_continuations"] == expected
