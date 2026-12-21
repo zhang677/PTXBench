@@ -67,6 +67,14 @@ When upgrading a CLI, review `DISABLED_FEATURES` and `_thread_start_params` in
 both modes. Verify that only web access changes. Rebuild the agent images
 and use fresh experiment roots after changing the policy.
 
+## Speedup targets
+
+Set `target_speedup` at the top level for a shared default. An entry in
+`runs` can override it with a nonnegative number. For example, with a default
+of `4.0`, adding `"target_speedup": 1.5` to one run gives that run a 1.5×
+target. Other runs keep 4×, even for the same workload. An explicit `0`
+overrides the default and disables the speedup target in multiturn feedback.
+
 ## Evaluation accounting and shutdown
 
 For every harness, the gateway reads the latest cumulative usage once when

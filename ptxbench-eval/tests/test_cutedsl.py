@@ -451,6 +451,37 @@ def test_kernel_policy_is_explicit_and_triton_only(tmp_path):
     assert result["all_passed"] and client.calls
 
 
+@pytest.mark.parametrize("default,override", [(4.0, 1.5), (4.0, 0), (0, 1.5), (None, 1.5)])
+def test_per_run_target_speedup(tmp_path, default, override):
+    write_inputs(tmp_path)
+    settings = dict(config(tmp_path), agent="codex-persistent", add_goal_command=False,
+                    task_view="multiturn", feedback_style="multiturn")
+    if default is not None:
+        settings["target_speedup"] = default
+    settings["runs"][0]["target_speedup"] = override
+    registry = prepare(settings)
+    for run_id, target in (("exp_000", override), ("exp_001", default)):
+        manifest = json.loads(registry.manifest_path(run_id).read_text())
+        assert manifest == registry.get_run(run_id)["manifest"]
+        assert manifest.get("target_speedup") == target
+        prompt = registry.prompt_path(run_id).read_text()
+        if target:
+            assert f"min_speedup >= {target}`" in prompt
+        else:
+            assert "Continue iteratively improving" in prompt
+            assert "min_speedup >=" not in prompt
+    prepare(settings)
+    _registry_for_launch(settings)
+
+
+@pytest.mark.parametrize("invalid", [None, True, -1, "1.5", float("inf"), float("nan")])
+def test_invalid_per_run_target_speedup(tmp_path, invalid):
+    settings = config(tmp_path)
+    settings["runs"][0]["target_speedup"] = invalid
+    with pytest.raises(ValueError, match="exp_000 target_speedup"):
+        prepare(settings)
+
+
 def test_prepare_token_budget_accounting(tmp_path):
     write_inputs(tmp_path)
     settings = config(tmp_path)

@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -39,6 +40,10 @@ def resolve_run_options(config: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("agy_sandbox_shell requires agent=agy and disable_web=true")
     validate_policy(config.get("kernel_policy", "default"), config.get("language"))
     for run in config.get("runs") or []:
+        if "target_speedup" in run:
+            target = run["target_speedup"]
+            if type(target) not in (int, float) or not math.isfinite(target) or target < 0:
+                raise ValueError(f"run {run.get('run_id')} target_speedup must be a finite nonnegative number")
         for key in ("token_budget", "token_budget_accounting", "max_turns", "kernel_policy", "agy_sandbox_shell"):
             if key in run:
                 raise ValueError(f"{key} is experiment-wide and must be set at the top level")
@@ -65,11 +70,6 @@ def _refinement_enabled(config: dict[str, Any]) -> bool:
     return (config.get("feedback_style") in ("multiturn", "blind")
             and config.get("task_view") == "multiturn"
             and config.get("add_goal_command") is False)
-
-
-def _iterative_prompt(config: dict[str, Any]) -> bool:
-    """Use the same goal-free instructions in both paper refinement conditions."""
-    return _refinement_enabled(config) and not config.get("target_speedup")
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -818,11 +818,15 @@ def prepare(config: dict[str, Any]) -> Registry:
         if manifest is None:
             manifest = _workload_manifest(workload_config)
             manifests[selector] = manifest
+        # Keep the cached workload independent of any one run's target.
+        if "target_speedup" in run:
+            manifest = WorkloadManifest.parse(dict(manifest.data, target_speedup=run["target_speedup"]))
+        target_speedup = manifest.data.get("target_speedup")
         prompt = _prompt_for_agent(
             agent,
             _agent_prompt(
-                target_speedup=manifest.data.get("target_speedup"),
-                iterative=_iterative_prompt(config),
+                target_speedup=target_speedup,
+                iterative=_refinement_enabled(config) and not target_speedup,
                 agy_mcp=agy_mcp,
                 task_view=task_view,
                 language=config["language"],
@@ -1095,6 +1099,8 @@ def _registry_for_launch(config: dict[str, Any]) -> Registry:
                 f"prepared experiment is missing prompt for {run_id}: {root}"
             )
         snapshot = WorkloadManifest.parse(read_json(registry.manifest_path(run_id)))
+        if snapshot.data.get("target_speedup") != run.get("target_speedup", config.get("target_speedup")):
+            raise ValueError(f"prepared run {run_id} has a different target_speedup")
         run_record = registry.get_run(run_id)
         saved_policy = (run_record.get("artifact_provenance") or {}).get("kernel_policy")
         if not _matches_kernel_policy(saved_policy, _kernel_policy(config)):
