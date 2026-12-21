@@ -372,5 +372,47 @@
     "structural_doc/document/arch_param_b200.md",
     "structural_doc/headers/simt.h",
     "structural_doc/headers/barrier_push_cluster.h"
+  ],
+  "hopper-no-header": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/arch_param_h100.md",
+    "structural_doc/document/debug_hints_sm90.md"
+  ],
+  "hopper-no-header-gdn-prefill-direct-unified": [
+    "hopper-no-header",
+    "structural_doc/patterns/gdn_prefill_direct_unified.md"
+  ],
+  "hopper-no-header-kda-prefill-unified": [
+    "hopper-no-header",
+    "structural_doc/patterns/kda_prefill_unified.md"
+  ],
+  "hopper-no-header-gdn-bwd-unified": [
+    "hopper-no-header",
+    "structural_doc/patterns/gdn_bwd_numerical_unified.md"
+  ],
+  "hopper-no-header-kda-bwd-unified": [
+    "hopper-no-header",
+    "structural_doc/patterns/kda_bwd_numerical_unified.md"
+  ],
+  "blackwell-no-header": [
+    "structural_doc/document/ptx_knowledge_sm90_plus.md",
+    "structural_doc/document/ptx_knowledge_sm100_plus.md",
+    "structural_doc/document/arch_param_b200.md"
+  ],
+  "blackwell-no-header-gdn-prefill-direct-unified": [
+    "blackwell-no-header",
+    "structural_doc/patterns/gdn_prefill_direct_unified.md"
+  ],
+  "blackwell-no-header-kda-prefill-unified": [
+    "blackwell-no-header",
+    "structural_doc/patterns/kda_prefill_unified.md"
+  ],
+  "blackwell-no-header-gdn-bwd-unified": [
+    "blackwell-no-header",
+    "structural_doc/patterns/gdn_bwd_numerical_unified.md"
+  ],
+  "blackwell-no-header-kda-bwd-unified": [
+    "blackwell-no-header",
+    "structural_doc/patterns/kda_bwd_numerical_unified.md"
   ]
 }
