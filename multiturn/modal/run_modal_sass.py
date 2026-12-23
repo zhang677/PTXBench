@@ -25,6 +25,14 @@ from sass_inputs import inputs, load
 
 PROFILER_PATH = "/workspace/ptxbench-sass"
 METRICS = ["inst_executed", "thread_inst_executed_true"]
+ATTEMPTS = 2  # Profiling attempts per submission before its turns stay unknown.
+# Service-health errors say nothing about the submission, so they are never saved as its outcome.
+TRANSIENT = ("GPU cleanup incomplete", "No healthy persistent workers", "refusing", "out of memory",
+             "CUDA_ERROR_OUT_OF_MEMORY", "GPU restart unavailable")
+
+
+class SubmissionFailure(ValueError):
+    """The submission itself could not be profiled, e.g. it timed out under the collector."""
 
 
 def check_ncu(sandbox, folder):
@@ -153,19 +161,37 @@ def cached_result(folder, gpu):
 def profile_one(client, folder, request, gpu, attempt, collector):
     atomic_write_json(folder / "request.json", request)
     task = client.submit_and_poll("profile", request, timeout=1200, emit=lambda *a, **kw: None)
+    if any(text in str(task.get("error")) for text in TRANSIENT):
+        atomic_write_json(folder / "failed_task.json", task)
+        raise RuntimeError(f"profiling service unhealthy in {folder}: {task.get('error')}")
+    # Saved so a failed submission is judged again offline on reruns instead of profiled again.
+    atomic_write_json(folder / "task.json", dict(attempt=attempt, collector=collector, task=task))
+    return judge_task(folder, request, task, gpu, attempt, collector)
+
+
+def replay_task(folder, request, gpu):
+    """Judge a saved service task offline. Move task.json aside to profile the submission again."""
+    saved = load(folder / "task.json")
+    try:
+        return judge_task(folder, request, saved["task"], gpu, saved["attempt"], saved["collector"])
+    except SubmissionFailure as exc:
+        print(f"unknown {folder.name[:12]}, saved task failed: {exc}", flush=True)
+        return None
+
+
+def judge_task(folder, request, task, gpu, attempt, collector):
     logs = task.get("logs") or []
     if (task["status"] != "completed" or task["kind"] != "profile" or len(logs) != 1 or
             task["definition"] != request["solution"]["definition"] or
             logs[0]["workload"]["uuid"] != request["workload_uuids"][0]):
-        atomic_write_json(folder / "failed_task.json", task)
-        raise RuntimeError(f"failed or mismatched {collector} task in {folder}: {task.get('error')}")
+        raise SubmissionFailure(f"failed or mismatched {collector} task in {folder}: {task.get('error')}")
     report = logs[0]["log"] or ""
     raw = report.encode()
     (folder / "profile.txt").write_bytes(raw)
     try:
         decision = judge(report, gpu, collector)
     except ValueError as exc:
-        raise ValueError(f"{exc}, see {folder / 'profile.txt'}") from exc
+        raise SubmissionFailure(f"{exc}, see {folder / 'profile.txt'}") from exc
     result = dict(job_key=folder.name, task_id=task["task_id"], attempt=attempt,
                   profile_sha256=hashlib.sha256(raw).hexdigest(), **decision)
     atomic_write_json(folder / "result.json", result)
@@ -191,9 +217,18 @@ def collect(config, missing, results):
                 raise RuntimeError("Modal replay differs from the original dataset")
         client = FibServeClient(effective["profile_base_url"], poll_interval=1)
         for index, (key, request) in enumerate(missing.items(), 1):
-            backend.check()
-            print(f"{collector} {gpu} {index}/{len(missing)} {request['solution']['definition']} {key[:12]}", flush=True)
-            results[key] = profile_one(client, out / "profiles" / key, request, gpu, attempt.name, collector)
+            for tries in range(1, ATTEMPTS + 1):
+                backend.check()
+                print(f"{collector} {gpu} {index}/{len(missing)} {request['solution']['definition']} {key[:12]}",
+                      flush=True)
+                try:
+                    results[key] = profile_one(client, out / "profiles" / key, request, gpu, attempt.name,
+                                               collector)
+                    break
+                except SubmissionFailure as exc:
+                    print(f"attempt {tries}/{ATTEMPTS} failed: {exc}", flush=True)
+            else:
+                print(f"unknown {key[:12]} after {ATTEMPTS} failed attempts", flush=True)
     finally:
         backend.release()
 
@@ -248,7 +283,12 @@ def run(path, *, dry_run=False, gpu=None, language=None, dataset_repo=None):
         results = {}
         missing = {}
         for key, request in jobs.items():
-            result = cached_result(out / "profiles" / key, context["gpu"])
+            folder = out / "profiles" / key
+            result = cached_result(folder, context["gpu"])
+            if result is None and (folder / "task.json").exists():
+                result = replay_task(folder, request, context["gpu"])
+                if result is None:
+                    continue  # A failed submission stays unknown without another profile.
             if result:
                 results[key] = result
             else:

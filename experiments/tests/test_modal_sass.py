@@ -129,8 +129,8 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
         return result
 
     sandbox.exec.side_effect = remote_cat
-    sandbox.poll.side_effect = [None, 0, None, 0]
-    reports = iter(["==ERROR==", report(("UBLKCP.S.G", 32))])
+    sandbox.poll.side_effect = [None, None, 0, None, 0]
+    reports = iter(["==ERROR==", "==ERROR==", report(("UBLKCP.S.G", 32))])
 
     def submit(self, endpoint, request, **kwargs):
         assert endpoint == "profile" and request["page"] == "source"
@@ -144,10 +144,13 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
                     logs=[dict(workload=dict(uuid=original["workloads"][0][1]), log=next(reports))])
 
     monkeypatch.setattr(sass.FibServeClient, "submit_and_poll", submit)
-    with pytest.raises(ValueError, match="incomplete"):
-        sass.run(path)
+    sass.run(path)  # Both attempts fail: the turns stay unknown and the sweep finishes.
     sandbox.terminate.assert_called_once_with(wait=True)
     assert sass.load(out / "summary.json")["unknown"] == 2
+    sass.run(path)  # The saved task is judged again offline, without a GPU.
+    assert modal.Sandbox.create.call_count == 1 and sass.load(out / "summary.json")["unknown"] == 2
+    task = next(out.glob("profiles/*/task.json"))
+    task.rename(task.with_name("task.retired.json"))  # Moving the saved task aside retries it.
     sass.run(path)
     # Existing raw NCU reports can be exported again without acquiring a GPU.
     profile = next(out.glob("profiles/*/profile.json"))
@@ -169,6 +172,17 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
     next(out.glob("profiles/*/profile.txt")).write_text("changed")
     with pytest.raises(ValueError, match="cached evidence mismatch"):
         sass.run(path)
+
+
+def test_unhealthy_service_is_not_saved_as_the_outcome(sass, tmp_path):
+    client = Mock()
+    client.submit_and_poll.return_value = dict(status="failed", kind="profile", task_id="t",
+                                               error="GPU cleanup incomplete on GPU-0; refusing replacement worker")
+    folder = tmp_path / "profiles" / "job"
+    request = dict(solution=dict(definition="gemm"), workload_uuids=["w"])
+    with pytest.raises(RuntimeError, match="unhealthy"):
+        sass.profile_one(client, folder, request, "B200", "attempt", "nvbit")
+    assert not (folder / "task.json").exists() and (folder / "failed_task.json").exists()
 
 
 def test_legacy_ncu_cache_reexports_without_gpu(sass, tmp_path, monkeypatch):

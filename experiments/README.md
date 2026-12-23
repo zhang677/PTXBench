@@ -145,10 +145,15 @@ Cached NCU source pages can regenerate these rows offline. Older NVBit
 opcode histograms require another GPU replay to recover per-address evidence.
 
 Check `attempts/*/ncu_check.log` for the driver version and NCU probe output,
-and `attempts/*/profiler.json` for the selected collector. A failed or
-incomplete profile stops the sweep. Unverified correct turns
-remain unknown and their run's best qualified speedup is null. Rerun the
-same command to reuse verified profiles. A fully cached config rents no GPU.
+and `attempts/*/profiler.json` for the selected collector. A submission that
+cannot be profiled, for example one that times out under the collector, gets a
+second attempt; after that its turns stay unknown and the sweep continues. Its
+service task is saved as `profiles/<hash>/task.json` and judged again offline on
+reruns, so it is not profiled again; move that file aside to retry. Errors from
+an unhealthy service, such as incomplete GPU cleanup, stop the sweep instead.
+Unverified correct turns remain unknown and their run's best qualified speedup
+is null. Rerun the same command to reuse verified profiles and saved tasks. A
+fully cached config rents no GPU.
 
 ## Multiturn experiments
 
