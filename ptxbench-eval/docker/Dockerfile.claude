@@ -13,6 +13,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash bubblewrap ca-certificates git python3 ripgrep socat && \
     rm -rf /var/lib/apt/lists/* && \
+    ln -s /usr/bin/python3 /usr/local/bin/python && \
     npm install --global "@anthropic-ai/claude-code@${CLAUDE_VERSION}" && \
     npm cache clean --force && \
     groupmod --new-name agent node && \

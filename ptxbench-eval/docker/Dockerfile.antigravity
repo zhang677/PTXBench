@@ -27,6 +27,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash ca-certificates python3 && \
     rm -rf /var/lib/apt/lists/* && \
+    ln -s /usr/bin/python3 /usr/local/bin/python && \
     groupmod --new-name agent ubuntu && \
     usermod --login agent --home /home/agent --move-home --shell /bin/bash ubuntu
 
