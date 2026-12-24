@@ -25,7 +25,9 @@ from sass_inputs import inputs, load
 
 PROFILER_PATH = "/workspace/ptxbench-sass"
 METRICS = ["inst_executed", "thread_inst_executed_true"]
-ATTEMPTS = 2  # Profiling attempts per submission before its turns stay unknown.
+ATTEMPTS = 1  # Profiling attempts per submission before its turns stay unknown.
+# Seconds the service may spend profiling one submission. Healthy Modal profiles took at most 110 s.
+PROFILE_TIMEOUT = 180
 # Service-health errors say nothing about the submission, so they are never saved as its outcome.
 TRANSIENT = ("GPU cleanup incomplete", "No healthy persistent workers", "refusing", "out of memory",
              "CUDA_ERROR_OUT_OF_MEMORY", "GPU restart unavailable")
@@ -112,11 +114,11 @@ def prepare(config, runs):
                            set=None, sections=None, page="source",
                            metrics=METRICS,
                            timeout=600, max_lines=None)
-            # The sandbox executable is a transport detail. Preserve the cache
-            # key used by existing NCU source pages.
+            # The sandbox executable and the time limit are transport details.
+            # Preserve the cache key used by existing NCU source pages.
             key = json_digest([context, request])
             row["job_key"] = key
-            jobs[key] = dict(request, ncu_path=PROFILER_PATH)
+            jobs[key] = dict(request, ncu_path=PROFILER_PATH, timeout=PROFILE_TIMEOUT)
     return context, rows, jobs
 
 

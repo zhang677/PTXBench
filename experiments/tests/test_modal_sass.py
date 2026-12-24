@@ -129,8 +129,8 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
         return result
 
     sandbox.exec.side_effect = remote_cat
-    sandbox.poll.side_effect = [None, None, 0, None, 0]
-    reports = iter(["==ERROR==", "==ERROR==", report(("UBLKCP.S.G", 32))])
+    sandbox.poll.side_effect = [None] * sass.ATTEMPTS + [0, None, 0]
+    reports = iter(["==ERROR=="] * sass.ATTEMPTS + [report(("UBLKCP.S.G", 32))])
 
     def submit(self, endpoint, request, **kwargs):
         assert endpoint == "profile" and request["page"] == "source"
@@ -144,7 +144,7 @@ def test_replay_resume_and_release(sass, tmp_path, monkeypatch, language, gpu):
                     logs=[dict(workload=dict(uuid=original["workloads"][0][1]), log=next(reports))])
 
     monkeypatch.setattr(sass.FibServeClient, "submit_and_poll", submit)
-    sass.run(path)  # Both attempts fail: the turns stay unknown and the sweep finishes.
+    sass.run(path)  # Every attempt fails: the turns stay unknown and the sweep finishes.
     sandbox.terminate.assert_called_once_with(wait=True)
     assert sass.load(out / "summary.json")["unknown"] == 2
     sass.run(path)  # The saved task is judged again offline, without a GPU.
@@ -191,6 +191,7 @@ def test_legacy_ncu_cache_reexports_without_gpu(sass, tmp_path, monkeypatch):
     context, _, jobs = sass.prepare(config, runs)
     request = dict(next(iter(jobs.values())))
     request.pop("ncu_path")
+    request["timeout"] = 600  # Legacy NCU pages were requested with the old limit.
     key = sass.json_digest([context, request])
     folder = tmp_path / "runtime_sass" / "profiles" / key
     raw = report(("UBLKCP.S.G", 32)).encode()
