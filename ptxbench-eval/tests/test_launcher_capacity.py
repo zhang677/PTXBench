@@ -481,7 +481,7 @@ def test_agy_bash_startup_blocks_outer_network_and_clears_key():
 
 
 @pytest.mark.parametrize("disable_web", [True, False])
-def test_agy_continues_after_cli_feedback_only_with_progress(batch, disable_web):
+def test_agy_voluntary_exit_is_not_resumed(batch, disable_web):
     batch.config.update(agent="agy", disable_web=disable_web, agy_sandbox_shell=disable_web,
                         add_goal_command=False, target_speedup=4.0, task_view="multiturn",
                         feedback_style="multiturn", max_turns=9)
@@ -495,11 +495,9 @@ def test_agy_continues_after_cli_feedback_only_with_progress(batch, disable_web)
     record = batch.registry.get_run("cli")
     batch.registry.update_run("cli", max_turns=9, manifest=dict(record["manifest"], target_speedup=4.0))
     run = batch.config["runs"][0]
-    assert launcher._launch_session(batch.config, batch.registry, run) is None
-    expected = [{"after_turn": 1, "conversation_id": "session"}]
-    assert batch.registry.get_run("cli")["agy_continuations"] == expected
-    batch.agents["cli"] = FakeAgent(events=[result])
-    assert launcher._launch_session(batch.config, batch.registry, run) == 0
+    assert launcher._launch_one(batch.config, batch.registry, run) == 0
+    assert batch.started == ["cli"]
     final = batch.registry.get_run("cli")
-    assert final["completion_validation"]["reason"] == "no_new_submission"
-    assert final["agy_continuations"] == expected
+    assert final["status"] == "failed"
+    assert final["completion_validation"]["reason"] == "target_speedup_not_met"
+    assert final["completion_validation"]["canonical_turns"] == 1

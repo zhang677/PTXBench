@@ -331,10 +331,8 @@ servers or lists subagent tools.
 For older no-web experiments that omit `agy_sandbox_shell` or set it to false,
 AGY has no shell and submits through the fixed-path MCP adapter.
 
-With multiturn tasks, multiturn or blind feedback and `add_goal_command` set
-to false, AGY can resume the same conversation after a clean exit that added
-an evaluation. A speedup target does not disable this behavior. Turn and token
-limits still apply.
+As with Codex and Claude Code, the launcher does not restart AGY when it exits
+on its own before reaching the turn or token limit.
 
 Use the sandboxed shell on a Linux host that supports nested user namespaces.
 The launcher uses the same Docker security options as the Claude runner

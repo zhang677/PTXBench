@@ -22,7 +22,7 @@ from .cutedsl import source_snapshot
 from .eval_exchange import EvalExchangeBroker
 from . import submission_usage
 from .codex_persistent_runner import CapacitySettings, PERSISTENT_AGENTS, unsnapshotted_session
-from .feedback import BLIND_REFINEMENT_PROMPT, feedback_style_from_config
+from .feedback import feedback_style_from_config
 from .models import WorkloadManifest, normalized_usage, validate_language_contract
 from .registry import Registry, TERMINAL_STATES
 from .task_view import agent_task_payload, task_view_from_config, validate_task_view
@@ -66,8 +66,10 @@ def _matches_kernel_policy(saved: Any, expected: dict[str, str] | None) -> bool:
     return isinstance(saved, dict) and saved.get("id") == expected["id"]
 
 
-def _refinement_enabled(config: dict[str, Any]) -> bool:
-    return (config.get("feedback_style") in ("multiturn", "blind")
+def _use_open_ended_prompt(config: dict[str, Any], target_speedup: float | int | None) -> bool:
+    """Ask for continual improvement instead of stating a completion goal."""
+    return (not target_speedup
+            and config.get("feedback_style") in ("multiturn", "blind")
             and config.get("task_view") == "multiturn"
             and config.get("add_goal_command") is False)
 
@@ -826,7 +828,7 @@ def prepare(config: dict[str, Any]) -> Registry:
             agent,
             _agent_prompt(
                 target_speedup=target_speedup,
-                iterative=_refinement_enabled(config) and not target_speedup,
+                iterative=_use_open_ended_prompt(config, target_speedup),
                 agy_mcp=agy_mcp,
                 task_view=task_view,
                 language=config["language"],
@@ -1317,9 +1319,6 @@ def _agy_completion_validation(
     all_passed = latest_evaluation.get("all_passed") is True
     min_speedup = latest_evaluation.get("min_speedup")
     record = registry.get_run(run_id)
-    prior = record.get("agy_continuations", [])
-    if prior and canonical_turns <= prior[-1]["after_turn"]:
-        return {**base, "valid": False, "reason": "no_new_submission"}
     if record.get("feedback_style") == "blind":
         # A blind agent cannot infer correctness or speedup from the receipt.
         return {**base, "valid": True, "reason": "blind_submission"}
@@ -1493,40 +1492,10 @@ def _finish_token_watcher(
         raise TimeoutError(f"token watcher did not finish within {timeout}s of agent exit")
 
 
-def _agy_refinement(record, validation, result_event):
-    """Continue only a clean voluntary exit that advanced this conversation."""
-    if not record.get("max_turns") or record.get("stop_request"):
-        return None
-    if validation["reason"] not in {
-        "blind_submission", "goal_met", "target_speedup_not_met", "latest_evaluator_result_incorrect",
-    }:
-        return None
-    prior = record.get("agy_continuations", [])
-    turns = validation["canonical_turns"]
-    conversation = result_event["result"].get("conversation_id")
-    if not isinstance(conversation, str) or not conversation:
-        return None
-    if prior and prior[-1]["conversation_id"] != conversation:
-        return None
-    if not (prior[-1]["after_turn"] if prior else 0) < turns < record["max_turns"]:
-        return None
-    return {"after_turn": turns, "conversation_id": conversation}
-
-
 def _launch_one(
     config: dict[str, Any], registry: Registry, run: dict[str, Any],
     cancellation: _LaunchCancellation | None = None,
 ) -> int:
-    while True:
-        code = _launch_session(config, registry, run, cancellation)
-        if code is not None:
-            return code
-
-
-def _launch_session(
-    config: dict[str, Any], registry: Registry, run: dict[str, Any],
-    cancellation: _LaunchCancellation | None = None,
-) -> int | None:
     cancellation = cancellation or _LaunchCancellation()
     cancellation.raise_if_cancelled()
     run_id = run["run_id"]
@@ -1621,13 +1590,7 @@ def _launch_session(
         "/workspace",
         config["agent_image"],
     ]
-    continuations = initial_record.get("agy_continuations", [])
-    start_turns = registry.canonical_turn_count(run_id) if agent == "agy" else 0
-    if continuations:
-        command.extend(_agent_argv(config, BLIND_REFINEMENT_PROMPT))
-        command.extend(["--conversation", continuations[-1]["conversation_id"]])
-    else:
-        command.extend(_agent_argv(config, prompt))
+    command.extend(_agent_argv(config, prompt))
     # Preparation can overlap another worker's failure. Serialize the final
     # cancellation check, process start, and registration with batch abort.
     with cancellation.lock:
@@ -1659,11 +1622,7 @@ def _launch_session(
     assert process.stdout is not None
     event_path = registry.harness_events_path(run_id)
     with event_path.open() if event_path.exists() else open(os.devnull) as saved_events:
-        previous_lines = 0
-        for previous_lines, saved in enumerate(saved_events, 1):
-            if continuations:
-                # AGY continues step indices across calls in the same conversation.
-                _usage_from_event(json.loads(saved)["payload"], step_usage)
+        previous_lines = sum(1 for _ in saved_events)
     for line_number, line in enumerate(process.stdout, start=previous_lines + 1):
         line = line.rstrip("\n")
         try:
@@ -1822,14 +1781,6 @@ def _launch_session(
                 result_event=agy_result_event,
                 permission_denial_notice=agy_permission_denial,
             )
-            # The registry records completed evaluations for both CLI and MCP.
-            followup = None
-            if _refinement_enabled(config) and completion_validation["canonical_turns"] > start_turns:
-                followup = _agy_refinement(current, completion_validation, agy_result_event)
-            if followup:
-                # Remain non-terminal while the same worker continues the session.
-                registry.update_run(run_id, status="prepared", agy_continuations=[*continuations, followup])
-                return None
             registry.update_run(
                 run_id,
                 status=(
