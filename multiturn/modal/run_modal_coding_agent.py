@@ -28,6 +28,8 @@ from urllib.request import urlopen
 import uuid
 
 PTXBENCH_GIT = 'https://github.com/zhang677/PTXBench.git'
+MODAL_OUTAGE_SECONDS = 600     # Continuous loss of contact before an experiment gives up.
+MODAL_RELEASE_SECONDS = 1800   # How long to keep retrying a sandbox termination.
 from modal_profile_runtime import (environment_options, GPU_ARCH, image_metadata, modal_environment,
                                    modal_gpu_request, read_dataset_provenance, sandbox_image,
                                    sandbox_start)
@@ -247,6 +249,61 @@ def stream_logs(stream, path):
         print(f'Modal log stream interrupted: {exc}', file=sys.stderr)
 
 
+def modal_network_errors():
+    """Errors that say nothing about the sandbox itself; Modal's own retry loop uses the same set."""
+    from modal.exception import ConnectionError, InternalError, ServiceError
+    return ConnectionError, InternalError, ServiceError, OSError
+
+
+class SandboxLiveness:
+    """Poll a sandbox without mistaking a short network outage for its exit."""
+
+    def __init__(self):
+        self.outage_started = None
+
+    def alive(self, sandbox):
+        try:
+            running = sandbox.poll() is None
+        except modal_network_errors() as exc:
+            now = time.monotonic()
+            if self.outage_started is None:
+                self.outage_started = now
+                print(f'Modal unreachable, tolerating up to {MODAL_OUTAGE_SECONDS} s: {exc!r}',
+                      file=sys.stderr, flush=True)
+            elif now - self.outage_started >= MODAL_OUTAGE_SECONDS:
+                raise RuntimeError(f'Modal unreachable for {MODAL_OUTAGE_SECONDS} s') from exc
+            return True
+        if self.outage_started is not None:
+            print(f'Modal reachable again after {time.monotonic() - self.outage_started:.0f} s',
+                  file=sys.stderr, flush=True)
+            self.outage_started = None
+        return running
+
+
+def terminate_sandbox(sandbox):
+    """Terminate and confirm, retrying network errors; an abandoned sandbox keeps billing."""
+    deadline = time.monotonic() + MODAL_RELEASE_SECONDS
+    delay = 2
+    try:
+        while True:
+            try:
+                sandbox.terminate(wait=True)
+                if sandbox.poll() is None:
+                    raise RuntimeError('Modal sandbox termination was not confirmed')
+                return
+            except modal_network_errors() as exc:
+                if time.monotonic() + delay > deadline:
+                    raise
+                print(f'Modal sandbox termination failed, retrying in {delay} s: {exc!r}',
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+    except BaseException:
+        print(f'WARNING: Modal sandbox {sandbox.object_id} may be STILL BILLING; stop it with: python -c '
+              f'"import modal; modal.Sandbox.from_id(\'{sandbox.object_id}\').terminate()"', file=sys.stderr, flush=True)
+        raise
+
+
 class ModalBackend:
     """One owned GPU sandbox per acquisition; reusable after verified release."""
 
@@ -255,6 +312,7 @@ class ModalBackend:
         self.folder = None
         self.modal = modal
         self.sandbox = None
+        self.liveness = SandboxLiveness()
         self.readers = []
 
     def acquire(self, folder, *, preflight=None):
@@ -290,7 +348,7 @@ class ModalBackend:
             workers = health.get('workers') or health.get('backends') or []
             return (health.get('status') == 'ok' and len(workers) == 1
                     and workers[0].get('healthy') is True and health.get('queue_size') == 0)
-        wait_ready(config['profile_base_url'], ready, lambda: self.sandbox.poll() is None,
+        wait_ready(config['profile_base_url'], ready, lambda: self.liveness.alive(self.sandbox),
                    settings['ready_timeout_seconds'])
         for remote, target in [('modal-runtime.json', 'runtime.json'),
                                *([('modal-dataset.json', 'dataset.json')] if config.get('dataset') else [])]:
@@ -308,15 +366,14 @@ class ModalBackend:
         return config
 
     def check(self):
-        if self.sandbox is None or self.sandbox.poll() is not None:
+        if self.sandbox is None or not self.liveness.alive(self.sandbox):
             raise RuntimeError('Modal sandbox exited during the experiment')
 
     def release(self):
         if self.sandbox is not None:
-            self.sandbox.terminate(wait=True)
-            if self.sandbox.poll() is None:
-                raise RuntimeError('Modal sandbox termination was not confirmed')
+            terminate_sandbox(self.sandbox)
             self.sandbox = None
+            self.liveness = SandboxLiveness()
         for reader in self.readers:
             reader.join(timeout=5)
         self.readers.clear()
@@ -345,6 +402,7 @@ def execute(config, modal):
     (root / 'source_config.json').write_text(json.dumps(config, indent=2) + '\n')
     label = 'ptxbench.modal-launch=' + uuid.uuid4().hex
     sandbox = process = None
+    liveness = SandboxLiveness()
     readers = []
     cleanup_errors = []
     launcher = [sys.executable, '-m', 'ptxbench_eval.launcher']
@@ -383,7 +441,7 @@ def execute(config, modal):
                 return (health.get('status') == 'ok' and len(workers) == 1
                         and workers[0].get('healthy') is True and health.get('queue_size') == 0)
             wait_ready(config['profile_base_url'], profile_ready,
-                       lambda: sandbox.poll() is None, settings['ready_timeout_seconds'])
+                       lambda: liveness.alive(sandbox), settings['ready_timeout_seconds'])
             probe = sandbox.exec('cat', '/workspace/modal-runtime.json', timeout=30)
             metadata.update(json.loads(probe.stdout.read()))
             probe.wait()
@@ -416,7 +474,7 @@ def execute(config, modal):
                     status = process.wait(timeout=config['status_interval_seconds'])
                     break
                 except subprocess.TimeoutExpired:
-                    if sandbox.poll() is not None:
+                    if not liveness.alive(sandbox):
                         raise RuntimeError('Modal sandbox exited during the experiment')
                     run(*launcher, 'status', root)
             run(*launcher, 'status', root)
@@ -448,7 +506,7 @@ def execute(config, modal):
             cleanup(stop_launcher)
             cleanup(stop_containers)
             if sandbox is not None:
-                cleanup(lambda: sandbox.terminate(wait=True))
+                cleanup(lambda: terminate_sandbox(sandbox))
             for reader in readers:
                 reader.join(timeout=5)
             os.environ['PATH'] = old_path
