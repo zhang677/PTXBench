@@ -40,7 +40,8 @@ descriptor block shapes, dot legality, register pressure, shared-memory use, and
 | Capability | Standard Triton mechanism |
 |---|---|
 | GPU program entry | `@triton.jit` |
-| Compile-time parameters | annotation `: tl.constexpr` |
+| Compile-time function parameters | `parameter: tl.constexpr` |
+| Module-level numeric constants used by JIT code | `NAME = tl.constexpr(value)` |
 | Grid identity | `tl.program_id`, `tl.num_programs` |
 | Block construction | `tl.arange`, `tl.full`, `tl.zeros` |
 | Global memory | pointer arithmetic plus `tl.load` / `tl.store` |
@@ -81,6 +82,29 @@ def run(x, scale, y):
 
 Scalar `scale` should remain a runtime argument if it varies often. Mark it `tl.constexpr` only when
 specializing on its value is intentional. Every distinct constexpr value can create another binary.
+
+Compile-time constants have different declaration rules depending on scope. Use `: tl.constexpr`
+for JIT function parameters and local constants inside JIT functions. For numeric constants defined
+at module scope and referenced by JIT code, explicitly construct `tl.constexpr(value)`. A
+module-level annotation alone does not create a constexpr object.
+
+When translating Python reference code, audit every global numeric constant accessed by a JIT
+kernel or helper. Prefer explicit constexpr parameters for specialization dimensions and local
+constants for fixed values.
+
+```python
+# Valid module-level constant:
+LOG2E = tl.constexpr(1.4426950408889634)
+
+@triton.jit
+def kernel(x, y, BLOCK: tl.constexpr):
+    D: tl.constexpr = 128  # Valid inside a JIT function
+    # ...
+
+# Neither declaration below permits direct access from JIT code:
+C = 64
+C: tl.constexpr = 64
+```
 
 ### 2.2 Launch syntax
 
