@@ -10,7 +10,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export PYTHONPATH="$PWD/ptxbench-eval/src${PYTHONPATH:+:$PYTHONPATH}"
 
 for gpu in h100 b200; do
-    for language in cuda triton; do
+    for language in cuda triton cutedsl; do
         config="experiments/configs/claude_opus55_${language}_${gpu}_modal.json"
         if [[ ${1:-} != --sass-only ]]; then
             python multiturn/modal/run_modal_coding_agent.py "$config"

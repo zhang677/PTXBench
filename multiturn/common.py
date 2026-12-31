@@ -942,6 +942,7 @@ class KernelAgent(DefaultAgent):
         message: dict,
         *,
         kernel_code_override: str | None = None,
+        stop_on_infra_failure: bool = True,
     ) -> list[dict]:
         """Evaluate an assistant answer without making a model API call.
 
@@ -990,6 +991,12 @@ class KernelAgent(DefaultAgent):
         obs = self.model.format_observation_messages(
             message, [output], self.get_template_vars()
         )
+        if stop_on_infra_failure and is_infra_failure_output(output.get("output") or ""):
+            # Keep the failure visible to resume selection, even in blind modes.
+            # The enclosing run/resume loop saves this observation before exiting.
+            self.add_messages(*obs)
+            raise RuntimeError("INFRA_TIMEOUT: profiling infrastructure failed; stopping for resume")
+
         if self.llm_context_policy == "full-blind-refinement":
             for observation in obs:
                 observation["content"] = BLIND_REFINEMENT_PROMPT
@@ -1063,6 +1070,8 @@ class KernelAgent(DefaultAgent):
             observations = self.evaluate_assistant_message(
                 self.messages[-1],
                 kernel_code_override=kernel_code,
+                # This path retains the exact answer and handles infra below.
+                stop_on_infra_failure=False,
             )
         except InterruptAgentFlow as e:
             self.add_messages(*e.messages)

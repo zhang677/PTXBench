@@ -6,7 +6,7 @@
   "model": "claude-opus-5-5",
   "effort": "xhigh",
   "claude_auth_file": "~/.claude/ptxbench-oauth-token",
-  "token_budget": 1000000,
+  "token_budget": 1500000,
   "token_budget_accounting": "weighted",
   "max_turns": 9,
   "disable_web": true,
@@ -165,21 +165,21 @@
     {
       "task_id": "mha_bwd_d96-p0",
       "definition": "mha_bwd_d96",
-      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "workload_uuid": "11bd51d8-1821-5e16-a119-095a19663c76",
       "run_id": "exp_mha_bwd_d96_triton_h100_opus55_000",
       "prompt_tag": "triton-hopper"
     },
     {
       "task_id": "mha_bwd_d96-p1",
       "definition": "mha_bwd_d96",
-      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "workload_uuid": "11bd51d8-1821-5e16-a119-095a19663c76",
       "run_id": "exp_mha_bwd_d96_triton_h100_opus55_001",
       "prompt_tag": "triton-hopper-012"
     },
     {
       "task_id": "mha_bwd_d96-p2",
       "definition": "mha_bwd_d96",
-      "workload_uuid": "082481a9-4a67-5c62-8093-560bb80e4c24",
+      "workload_uuid": "11bd51d8-1821-5e16-a119-095a19663c76",
       "run_id": "exp_mha_bwd_d96_triton_h100_opus55_002",
       "prompt_tag": "triton-hopper-013"
     },

@@ -5,11 +5,6 @@ on the same profiling service used by the multiturn experiments.
 
 ## Modal benchmarks
 
-Each config runs Claude Opus 5.5 or GPT-6.3 Astra at `xhigh` effort on one H100 or B200. It covers the ten
-paper workloads plus GDN and KDA prefill and backward. BF16 GEMM and all six
-MHA workloads each use three prompt variants. The other seven workloads each
-use one, for 28 runs per config with up to nine evaluations per run.
-
 Follow the [Modal setup instructions](../multiturn/modal/README.md), including
 Docker and the PTXBench evaluator. For Claude Code, save the token from
 `claude setup-token` in `~/.claude/ptxbench-oauth-token`. For Codex, sign in
@@ -17,16 +12,20 @@ with a ChatGPT plan and use `~/.codex/auth.json`. From the repository root,
 choose the command for your model to run the benchmark with runtime
 instruction qualification.
 
+The CuTeDSL configs also need the CuTeDSL 4.6.2 source, the version the profiling
+service installs, for the agent to read. Put its `cutlass/` package in
+`.ptxbench/cutedsl-source-4.6.2/`, which Git ignores, or change `cutedsl_source`.
+
 ```bash
 bash experiments/benchmark/claude_opus_55_xhigh.sh
 bash experiments/benchmark/gpt_astra_63_xhigh.sh
 ```
 
-Each script runs CUDA and Triton on H100, then CUDA and Triton on B200.
+Each script runs CUDA, Triton and CuTeDSL on H100, then the same on B200.
 After each config finishes, it releases the agent's profiler and rents one
 matching Modal GPU for any missing runtime SASS profiles. This adds
 GPU cost. Use `--agent-only` to skip collection. To collect or resume evidence
-for all four completed experiments without calling the model, choose the
+for all six completed experiments without calling the model, choose the
 matching command.
 
 ```bash
@@ -34,18 +33,6 @@ bash experiments/benchmark/claude_opus_55_xhigh.sh --sass-only
 bash experiments/benchmark/gpt_astra_63_xhigh.sh --sass-only
 ```
 
-To run just the coding agent for one config, choose the corresponding command.
-
-```bash
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_cuda_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_triton_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_cuda_b200_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/claude_opus55_triton_b200_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/codex_gpt63_astra_cuda_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/codex_gpt63_astra_triton_h100_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/codex_gpt63_astra_cuda_b200_modal.json
-python multiturn/modal/run_modal_coding_agent.py experiments/configs/codex_gpt63_astra_triton_b200_modal.json
-```
 
 The launcher fetches the selected workloads from `AccRL/accrl-training`.
 FP8 GEMM uses generated inputs with FP32 scales on H100 and packed UE8M0
