@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -95,6 +96,42 @@ def normalize_outputs(
     )
 
 
+def find_non_finite_error(tensor: torch.Tensor) -> Optional[float]:
+    """Return inf or nan if tensor contains non-finite values, else None.
+
+    Falls back to float32 when torch.isinf or torch.isnan is not implemented
+    for the native dtype (e.g. float8 dtypes on some PyTorch builds). Packed
+    dtypes that also cannot cast to float32 (e.g. float4_e2m1fn_x2) have no
+    inf/nan encodings and return None.
+    """
+    if not (tensor.is_floating_point() or tensor.is_complex()):
+        return None
+
+    f32: Optional[torch.Tensor] = None
+    for check_fn, err_val in ((torch.isinf, float("inf")), (torch.isnan, float("nan"))):
+        target = tensor if f32 is None else f32
+        try:
+            has_non_finite = bool(check_fn(target).any().item())
+        except NotImplementedError:
+            if f32 is not None:
+                return None
+            try:
+                f32 = tensor.to(torch.float32)
+            except NotImplementedError:
+                return None
+            has_non_finite = bool(check_fn(f32).any().item())
+        if has_non_finite:
+            return err_val
+    return None
+
+
+def max_error(current: float, value: float) -> float:
+    """Return the larger error while propagating NaN."""
+    if math.isnan(current) or math.isnan(value):
+        return float("nan")
+    return max(current, value)
+
+
 def compute_error_stats(
     output: torch.Tensor,
     reference: torch.Tensor,
@@ -107,6 +144,7 @@ def compute_error_stats(
     eps = 1e-8
     abs_error = torch.abs(x - y)
     rel_error = abs_error / (torch.abs(y) + eps)
+    rel_error.masked_fill_(torch.isinf(abs_error), float("inf"))
 
     total_elements = abs_error.numel()
     if total_elements == 0:
@@ -117,7 +155,9 @@ def compute_error_stats(
     )
     if required_matched_ratio is None:
         required_matched_ratio = 1.0
-    exceeds_tol_mask = (abs_error > cfg.atol) & (rel_error > cfg.rtol)
+    # Negate the within-tolerance predicate so NaN errors count as mismatches
+    # rather than passing because IEEE 754 ordered comparisons with NaN are False.
+    exceeds_tol_mask = ~((abs_error <= cfg.atol) | (rel_error <= cfg.rtol))
     exceeds_count = float(exceeds_tol_mask.sum().item())
     matched_ratio = 1.0 - (exceeds_count / float(total_elements))
     matched_ratio = max(0.0, min(1.0, matched_ratio))

@@ -14,10 +14,12 @@ from flashinfer_bench.bench.runner.runner import BaselineHandle, DeviceBaseline
 from flashinfer_bench.bench.timing import time_runnable, time_runnable_rotating
 from flashinfer_bench.bench.utils import (
     compute_error_stats,
+    find_non_finite_error,
     gen_inputs,
     load_safetensors,
     load_safetensors_outputs,
     make_eval,
+    max_error,
 )
 from flashinfer_bench.compile import BuilderRegistry, Runnable
 from flashinfer_bench.data import (
@@ -166,24 +168,7 @@ class DefaultEvaluator(Evaluator):
                         status=EvaluationStatus.INCORRECT_DTYPE, device=device, log_path=log_path
                     )
 
-                # Non-finite values check. torch.isinf / torch.isnan are not
-                # implemented for some low-bit dtypes (e.g. float8_e4m3fn);
-                # skip the individual check that raises NotImplementedError
-                # rather than failing the whole evaluation.
-                non_finite_err_val = None
-                try:
-                    has_inf = torch.isinf(sol_tensor).any().item()
-                except NotImplementedError:
-                    has_inf = False
-                if has_inf:
-                    non_finite_err_val = float("inf")
-                else:
-                    try:
-                        has_nan = torch.isnan(sol_tensor).any().item()
-                    except NotImplementedError:
-                        has_nan = False
-                    if has_nan:
-                        non_finite_err_val = float("nan")
+                non_finite_err_val = find_non_finite_error(sol_tensor)
 
                 if non_finite_err_val is not None:
                     per_output[output_name] = {
@@ -217,10 +202,10 @@ class DefaultEvaluator(Evaluator):
                         "passed": True,
                     },
                 )
-                output_metrics["max_absolute_error"] = max(
+                output_metrics["max_absolute_error"] = max_error(
                     output_metrics["max_absolute_error"], abs_err
                 )
-                output_metrics["max_relative_error"] = max(
+                output_metrics["max_relative_error"] = max_error(
                     output_metrics["max_relative_error"], rel_err
                 )
                 output_metrics["min_matched_ratio"] = min(
@@ -231,8 +216,8 @@ class DefaultEvaluator(Evaluator):
                 if exceeds_tol:
                     numerical_incorrect = True
 
-                max_abs = max(max_abs, abs_err)
-                max_rel = max(max_rel, rel_err)
+                max_abs = max_error(max_abs, abs_err)
+                max_rel = max_error(max_rel, rel_err)
 
         correctness = Correctness(
             max_relative_error=max_rel, max_absolute_error=max_abs, extra={"per_output": per_output}
@@ -384,14 +369,13 @@ def _timed_output_mismatch(
                 float("nan"),
                 float("nan"),
             )
-        for non_finite, value in ((torch.isinf, float("inf")), (torch.isnan, float("nan"))):
-            try:
-                if non_finite(sol).any().item():
-                    return _TimedOutputMismatch(
-                        f"output '{name}' contains non-finite values", value, value
-                    )
-            except NotImplementedError:
-                pass
+        non_finite_err_val = find_non_finite_error(sol)
+        if non_finite_err_val is not None:
+            return _TimedOutputMismatch(
+                f"output '{name}' contains non-finite values",
+                non_finite_err_val,
+                non_finite_err_val,
+            )
         abs_err, rel_err, exceeds_tol, _ = compute_error_stats(sol, ref, cfg, output_name=name)
         if exceeds_tol:
             return _TimedOutputMismatch(
