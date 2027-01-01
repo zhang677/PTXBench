@@ -9,7 +9,12 @@ import torch
 from typing_extensions import override
 
 from flashinfer_bench.bench.config import ResolvedEvalConfig
-from flashinfer_bench.bench.utils import compute_error_stats, make_eval
+from flashinfer_bench.bench.utils import (
+    compute_error_stats,
+    find_non_finite_error,
+    make_eval,
+    max_error,
+)
 from flashinfer_bench.compile import Runnable
 from flashinfer_bench.data import Correctness, Definition, Evaluation, EvaluationStatus
 
@@ -88,11 +93,7 @@ class DsaSparseAttentionEvaluator(DefaultEvaluator):
                         status=EvaluationStatus.INCORRECT_DTYPE, device=device, log_path=log_path
                     )
 
-                non_finite_err_val = None
-                if torch.isinf(sol_tensor).any().item():
-                    non_finite_err_val = float("inf")
-                elif torch.isnan(sol_tensor).any().item():
-                    non_finite_err_val = float("nan")
+                non_finite_err_val = find_non_finite_error(sol_tensor)
 
                 if non_finite_err_val is not None:
                     correctness = Correctness(
@@ -110,8 +111,8 @@ class DsaSparseAttentionEvaluator(DefaultEvaluator):
                 if exceeds_tol:
                     numerical_incorrect = True
 
-                max_abs = max(max_abs, abs_err)
-                max_rel = max(max_rel, rel_err)
+                max_abs = max_error(max_abs, abs_err)
+                max_rel = max_error(max_rel, rel_err)
 
         correctness = Correctness(max_relative_error=max_rel, max_absolute_error=max_abs)
 

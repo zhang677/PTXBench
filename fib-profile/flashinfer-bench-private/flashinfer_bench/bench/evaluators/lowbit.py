@@ -9,7 +9,12 @@ import torch
 from typing_extensions import override
 
 from flashinfer_bench.bench.config import ResolvedEvalConfig
-from flashinfer_bench.bench.utils import compute_error_stats, make_eval
+from flashinfer_bench.bench.utils import (
+    compute_error_stats,
+    find_non_finite_error,
+    make_eval,
+    max_error,
+)
 from flashinfer_bench.compile import Runnable
 from flashinfer_bench.data import Correctness, Definition, Evaluation, EvaluationStatus
 
@@ -79,23 +84,7 @@ class LowBitEvaluator(DefaultEvaluator):
                         status=EvaluationStatus.INCORRECT_DTYPE, device=device, log_path=log_path
                     )
 
-                # torch.isinf / torch.isnan are not implemented for some
-                # low-bit dtypes (e.g. float8_e4m3fn); skip the individual
-                # check that raises NotImplementedError rather than failing.
-                non_finite_err_val: Optional[float] = None
-                try:
-                    has_inf = torch.isinf(sol_tensor).any().item()
-                except NotImplementedError:
-                    has_inf = False
-                if has_inf:
-                    non_finite_err_val = float("inf")
-                else:
-                    try:
-                        has_nan = torch.isnan(sol_tensor).any().item()
-                    except NotImplementedError:
-                        has_nan = False
-                    if has_nan:
-                        non_finite_err_val = float("nan")
+                non_finite_err_val = find_non_finite_error(sol_tensor)
 
                 if non_finite_err_val is not None:
                     correctness = Correctness(
@@ -116,8 +105,8 @@ class LowBitEvaluator(DefaultEvaluator):
                     numerical_incorrect = True
 
                 min_matched_ratio = min(min_matched_ratio, matched_ratio)
-                max_abs = max(max_abs, abs_err)
-                max_rel = max(max_rel, rel_err)
+                max_abs = max_error(max_abs, abs_err)
+                max_rel = max_error(max_rel, rel_err)
 
         correctness = Correctness(
             max_relative_error=max_rel,
