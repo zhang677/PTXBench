@@ -17,7 +17,7 @@ def request_json(url, payload=None, timeout=30):
         return json.load(response)
 
 
-def check_metadata(base, expected_backends, startup_wait_s):
+def check_metadata(base, expected_backends, startup_wait_s, dataset_root=DATASET_ROOT):
     deadline = time.monotonic() + startup_wait_s
     while True:
         health = request_json(f"{base}/health")
@@ -32,15 +32,15 @@ def check_metadata(base, expected_backends, startup_wait_s):
         raise RuntimeError(f"nonempty queue before smoke: {health}")
 
     cases = []
-    for definition_path in sorted((DATASET_ROOT / "definitions").rglob("*.json")):
+    for definition_path in sorted((dataset_root / "definitions").rglob("*.json")):
         definition = json.loads(definition_path.read_text())
         name = definition["name"]
-        workload_path = next((DATASET_ROOT / "workloads").rglob(f"{name}.jsonl"))
+        workload_path = next((dataset_root / "workloads").rglob(f"{name}.jsonl"))
         workloads = [json.loads(line)["workload"] for line in workload_path.read_text().splitlines() if line.strip()]
         cases.append((name, definition, workloads))
 
     if not cases:
-        raise RuntimeError(f"no definitions in {DATASET_ROOT}")
+        raise RuntimeError(f"no definitions in {dataset_root}")
     for backend in backends:
         url = backend["url"]
         for name, _, workloads in cases:
@@ -48,8 +48,10 @@ def check_metadata(base, expected_backends, startup_wait_s):
             if remote["name"] != name:
                 raise RuntimeError(f"{url} returned wrong definition for {name}")
             remote_workloads = request_json(f"{url}/definitions/{name}/workloads")
-            expected = {w["uuid"] for w in workloads}
-            if {w["uuid"] for w in remote_workloads} != expected:
+            expected = {w["uuid"]: w["axes"] for w in workloads}
+            actual = {w["uuid"]: w["axes"] for w in remote_workloads}
+            if (actual != expected or len(expected) != len(workloads)
+                    or len(actual) != len(remote_workloads)):
                 raise RuntimeError(f"{url} has wrong workloads for {name}")
     print(f"Metadata passed: {len(backends)} healthy backends, {len(cases)} definitions")
     return cases, backends
@@ -81,7 +83,11 @@ def evaluate_reference(base, case, deadline_s):
         if result["status"] == "completed":
             traces = result.get("traces") or []
             statuses = [(trace.get("evaluation") or {}).get("status") for trace in traces]
-            if len(statuses) != len(workloads) or any(status != "PASSED" for status in statuses):
+            expected = sorted(w["uuid"] for w in workloads)
+            received = sorted((trace.get("workload") or {}).get("uuid", "") for trace in traces)
+            if received != expected:
+                raise RuntimeError(f"{name} task {task_id} returned wrong workload IDs: {received}")
+            if any(status != "PASSED" for status in statuses):
                 raise RuntimeError(f"{name} task {task_id} completed without passing: {statuses}")
             print(f"Evaluation passed: {name}, task {task_id}, endpoint {base}")
             return
@@ -97,9 +103,11 @@ def main():
     parser.add_argument("--deadline-s", type=int, default=600)
     parser.add_argument("--startup-wait-s", type=int, default=180)
     parser.add_argument("--all", action="store_true", help="evaluate every included workload")
+    parser.add_argument("--dataset-root", type=Path, default=DATASET_ROOT,
+                        help="local copy of the mounted profiling dataset")
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
-    cases, backends = check_metadata(base, args.backends, args.startup_wait_s)
+    cases, backends = check_metadata(base, args.backends, args.startup_wait_s, args.dataset_root)
     if args.all:
         for case in cases:
             evaluate_reference(base, case, args.deadline_s)
