@@ -93,3 +93,29 @@ This verifier targets the bundled evaluator subset; an external dataset needs
 checks using its own definitions and workloads.
 
 Key overrides: `IMAGE`, `NAME`, `HOST_DATASET_DIR`, `FIB_DATASET_MODE`, `GPUS`, `FIB_DEVICES`, `FIB_GPU_MAX_TEMP_C`, `PROFILE_PORT`, `HOST_PROFILE_PORT`, and `TVM_FFI_CUDA_ARCH_LIST` for container creation; `FIB_GPU_COOLDOWN_SLEEP_S`, `PROFILE_MAX_GPUS`, and `FIB_TIMEOUT` for restarts.
+
+### Optional GEMM row-boundary sweep
+
+The bundled Qwen3 QKV projection uses 8192 rows, divisible by common tile sizes.
+To exercise partial row tiles, generate an isolated dataset with M = 1,
+31/32/33, 63/64/65, 127/128/129 and 257. N = 7168, K = 5120, the BF16
+reference and random input specifications stay fixed. Workload UUIDs are
+deterministic functions of the original UUID and M. The new dataset does
+not contain the default workloads. Keep it separate from published runs.
+
+From `fib-profile/`, on an idle profiling host with the image built, use a
+fresh output path. The launch command recreates the profiling container.
+
+```bash
+sweep="$PWD/gemm-tail-dataset"
+python3 scripts/gemm_sweep.py "$sweep"
+HOST_DATASET_DIR="$sweep" FIB_DATASET_MODE=existing ./scripts/run_container.sh
+docker exec fib-profile bash -lc 'bash /workspace/scripts/entrypoint.sh'
+./scripts/run_complete_verify.sh --dataset-root "$sweep"
+```
+
+The verifier compares the local axis values and UUIDs with every backend and
+checks that the dispatcher returned one passing reference trace per UUID.
+For a candidate kernel, submit the generated workload UUIDs to /evaluate
+with the same definition. The default evaluator scripts still request the
+original UUID. Restore the default mount before running those scripts.
